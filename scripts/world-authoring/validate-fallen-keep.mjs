@@ -55,7 +55,27 @@ export async function validateFallenKeep(vite, config) {
       assert.ok(Math.hypot(placement.position[0] - spot.center[0], placement.position[2] - spot.center[1]) >= spot.radius, `${placement.name} entered ${spot.id}.`);
     }
   }
-  const assets = ['wall-a','wall-b','corner','gate','cottage','barracks','chapel','hall','landscape','siege-debris'];
+  // Exercise the actual navigation graph around the new partitions, not just a flood fill.
+  const { WorldNavigation } = await vite.ssrLoadModule('/src/domain/world/WorldNavigation.ts');
+  const navigation = new WorldNavigation(config.AREAS, config.WORLD_CONNECTIONS);
+  const unlocked = [1, 2, 3, 4];
+  const worldPoint = (x, z) => ({ x: x + area.originX, z: z + area.originZ });
+  for (const destination of destinations) {
+    const target = worldPoint(destination.x, destination.z);
+    assert.ok(navigation.nearestRoute(3, worldPoint(-32, 3.6), [{ id: destination.id, areaId: 3, position: target }], unlocked), `Navigation cannot reach ${destination.id}.`);
+  }
+  // These lanes have space for an actor to move off their centreline.
+  for (const [name, from, to] of [
+    ['smithy lane', [-19, -10], [-9, -10]],
+    ['barracks passage', [3, 8], [3, 16]],
+    ['east pocket mouth', [28, -12], [28, -18]],
+  ]) for (let i = 0; i <= 20; i++) {
+    const point = worldPoint(from[0] + (to[0] - from[0]) * i / 20, from[1] + (to[1] - from[1]) * i / 20);
+    assert.ok(!area.collision.some((shape) => !shape.activation && circleOverlapsWorldCollision(point, 1.5, shape)), `${name} needs 3 m clear passage.`);
+  }
+  assert.ok(!navigation.directlyReachable(3, worldPoint(28, -18), worldPoint(33.5, -18), unlocked), 'The pocket wall must guide movement through its mouth.');
+  assert.ok(navigation.nearestRoute(3, worldPoint(28, -18), [{ id: 'around pocket', areaId: 3, position: worldPoint(33.5, -18) }], unlocked), 'The pocket must retain a route around its wall.');
+  const assets = ['wall-a','wall-b','corner','gate','cottage','barracks','chapel','hall','landscape','siege-debris','ballista','barrel-stack','crate','crate-open','lumber','wheelbarrow','barrel'];
   let totalBytes = 0, totalTriangles = 0;
   for (const asset of assets) {
     const bytes = await readFile(`public/assets/world/shared/models/fallen-keep-${asset}.glb`);

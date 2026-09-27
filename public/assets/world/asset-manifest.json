@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-09-27T06:00:42.284Z",
+  "generatedAt": "2026-09-27T12:38:49.474Z",
   "assets": [
     {
       "key": "boundary.area4Fence",
@@ -935,6 +935,20 @@
       }
     },
     {
+      "key": "ruin.ballistaDebris",
+      "sourceRoot": "public",
+      "source": "assets/world/shared/models/fallen-keep-ballista.glb",
+      "runtime": "assets/world/shared/models/fallen-keep-ballista.glb",
+      "sourceDigest": {
+        "bytes": 46692,
+        "sha256": "956dfadd124461c271232c26661c9016bab76d8e2503be32bb38cd4043182905"
+      },
+      "runtimeDigest": {
+        "bytes": 46692,
+        "sha256": "956dfadd124461c271232c26661c9016bab76d8e2503be32bb38cd4043182905"
+      }
+    },
+    {
       "key": "ruin.barracks",
       "sourceRoot": "public",
       "source": "assets/world/shared/models/fallen-keep-barracks.glb",
@@ -946,6 +960,34 @@
       "runtimeDigest": {
         "bytes": 353652,
         "sha256": "ff207f5856398f4a0aa2da4cdf789b08c0601199937f9009741d89c09a228bb4"
+      }
+    },
+    {
+      "key": "ruin.barrel",
+      "sourceRoot": "public",
+      "source": "assets/world/shared/models/fallen-keep-barrel.glb",
+      "runtime": "assets/world/shared/models/fallen-keep-barrel.glb",
+      "sourceDigest": {
+        "bytes": 32736,
+        "sha256": "1fd7755db0a6ec6f8fa85cc8a01cc0e3ebbcf5d10e93053d4b1fd582c036d421"
+      },
+      "runtimeDigest": {
+        "bytes": 32736,
+        "sha256": "1fd7755db0a6ec6f8fa85cc8a01cc0e3ebbcf5d10e93053d4b1fd582c036d421"
+      }
+    },
+    {
+      "key": "ruin.barrelStack",
+      "sourceRoot": "public",
+      "source": "assets/world/shared/models/fallen-keep-barrel-stack.glb",
+      "runtime": "assets/world/shared/models/fallen-keep-barrel-stack.glb",
+      "sourceDigest": {
+        "bytes": 91964,
+        "sha256": "cb6949b06ed7638b936e14ee1b379debf6c85e7dadfa8d9bc4a03d2a4c6c8463"
+      },
+      "runtimeDigest": {
+        "bytes": 91964,
+        "sha256": "cb6949b06ed7638b936e14ee1b379debf6c85e7dadfa8d9bc4a03d2a4c6c8463"
       }
     },
     {
@@ -988,6 +1030,34 @@
       "runtimeDigest": {
         "bytes": 310500,
         "sha256": "3e47f4ab888d2427e1c4cf5456d30a8546b872695b0cb7e6f95a7807a40acfae"
+      }
+    },
+    {
+      "key": "ruin.crate",
+      "sourceRoot": "public",
+      "source": "assets/world/shared/models/fallen-keep-crate.glb",
+      "runtime": "assets/world/shared/models/fallen-keep-crate.glb",
+      "sourceDigest": {
+        "bytes": 24192,
+        "sha256": "9687c40a2fe08ba2b1d59f941103b0dc0e6eae9e8d6a2318f507f49d50903eca"
+      },
+      "runtimeDigest": {
+        "bytes": 24192,
+        "sha256": "9687c40a2fe08ba2b1d59f941103b0dc0e6eae9e8d6a2318f507f49d50903eca"
+      }
+    },
+    {
+      "key": "ruin.crateOpen",
+      "sourceRoot": "public",
+      "source": "assets/world/shared/models/fallen-keep-crate-open.glb",
+      "runtime": "assets/world/shared/models/fallen-keep-crate-open.glb",
+      "sourceDigest": {
+        "bytes": 29248,
+        "sha256": "849c7a408e21f32394f9dfd611546af4e46fbfed19b2f8245065ae54084ab3d0"
+      },
+      "runtimeDigest": {
+        "bytes": 29248,
+        "sha256": "849c7a408e21f32394f9dfd611546af4e46fbfed19b2f8245065ae54084ab3d0"
       }
     },
     {
@@ -1099,6 +1169,20 @@
       }
     },
     {
+      "key": "ruin.lumber",
+      "sourceRoot": "public",
+      "source": "assets/world/shared/models/fallen-keep-lumber.glb",
+      "runtime": "assets/world/shared/models/fallen-keep-lumber.glb",
+      "sourceDigest": {
+        "bytes": 29072,
+        "sha256": "237fa7463766003d42c69525c8bdbf5ef5b38b86cb2bdd72c265ef6906572414"
+      },
+      "runtimeDigest": {
+        "bytes": 29072,
+        "sha256": "237fa7463766003d42c69525c8bdbf5ef5b38b86cb2bdd72c265ef6906572414"
+      }
+    },
+    {
       "key": "ruin.rubbleHalf",
       "source": "kaykit-dungeon/rubble_half.gltf",
       "runtime": "assets/world/shared/models/ruin-rubble-half.glb",
@@ -1143,12 +1227,26 @@
       "source": "assets/world/shared/models/fallen-keep-siege-debris.glb",
       "runtime": "assets/world/shared/models/fallen-keep-siege-debris.glb",
       "sourceDigest": {
-        "bytes": 57160,
-        "sha256": "17139baaf7df9fdf1c837fb291fa79b31617f20c16578e92c226e51e142eae05"
+        "bytes": 57220,
+        "sha256": "165591bd8cb2fce2c0e881b521ef629d6d9558916816c562bb688e5cc27acf90"
       },
       "runtimeDigest": {
-        "bytes": 57160,
-        "sha256": "17139baaf7df9fdf1c837fb291fa79b31617f20c16578e92c226e51e142eae05"
+        "bytes": 57220,
+        "sha256": "165591bd8cb2fce2c0e881b521ef629d6d9558916816c562bb688e5cc27acf90"
+      }
+    },
+    {
+      "key": "ruin.wheelbarrow",
+      "sourceRoot": "public",
+      "source": "assets/world/shared/models/fallen-keep-wheelbarrow.glb",
+      "runtime": "assets/world/shared/models/fallen-keep-wheelbarrow.glb",
+      "sourceDigest": {
+        "bytes": 36212,
+        "sha256": "47dc51a11a8eda964191ba8620976fc9b4478853e02422e2ffb94f24ace49e0b"
+      },
+      "runtimeDigest": {
+        "bytes": 36212,
+        "sha256": "47dc51a11a8eda964191ba8620976fc9b4478853e02422e2ffb94f24ace49e0b"
       }
     },
     {

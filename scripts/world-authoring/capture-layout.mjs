@@ -10,13 +10,14 @@ const repositoryRoot = process.cwd();
 const minionsOnly = process.argv.includes('--minions');
 const greenhavenOnly = process.argv.includes('--greenhaven');
 const highwoodOnly = process.argv.includes('--highwood');
+const fallenKeepOnly = process.argv.includes('--fallen-keep');
 const area4BridgesOnly = process.argv.includes('--area4-bridges');
 const area4ThroneOnly = process.argv.includes('--area4-throne');
 const area4TerrainOnly = process.argv.includes('--area4-terrain');
 const area4ForestOnly = process.argv.includes('--area4-forest');
 const area4BoundariesOnly = process.argv.includes('--area4-boundaries');
 const viewerPort = 4174;
-const viewerUrl = `http://127.0.0.1:${viewerPort}${minionsOnly ? '/?minions' : greenhavenOnly ? '/?greenhaven' : highwoodOnly ? '/?highwood' : ''}`;
+const viewerUrl = `http://127.0.0.1:${viewerPort}${minionsOnly ? '/?minions' : greenhavenOnly ? '/?greenhaven' : highwoodOnly ? '/?highwood' : fallenKeepOnly ? '/?fallen-keep' : ''}`;
 const capturesRoot = path.join(repositoryRoot, 'authoring', 'generated', 'captures');
 const debugRoot = path.join(repositoryRoot, 'authoring', 'generated', 'debug');
 const edgeCandidates = [
@@ -163,7 +164,27 @@ try {
   await Promise.all([client.send('Page.enable'), client.send('Runtime.enable')]);
   await waitForReady(client);
 
-  if (highwoodOnly) {
+  if (fallenKeepOnly) {
+    const assert = (await import('node:assert/strict')).default;
+    await evaluate(client, 'window.__WORLD_AUTHORING_GATES__(true)');
+    await capture(client, path.join(capturesRoot, 'area3-dressing-overview.png'), 'fallen-keep', 1280, 1100);
+    const overview = await evaluate(client, 'window.__WORLD_AUTHORING_DIAGNOSTICS__()');
+    assert.equal(overview.fallbacks, 0, 'All Fallen Keep assets must load.');
+    for (const preset of ['portrait', 'smithy', 'barracks', 'east-pocket']) await capture(client, path.join(capturesRoot, `iphone-12-fallen-keep-${preset}.png`), `fallen-keep:${preset}`, 390, 844);
+    const portrait = await evaluate(client, 'window.__WORLD_AUTHORING_DIAGNOSTICS__()');
+    await evaluate(client, 'window.__WORLD_AUTHORING_DIAGNOSTICS__(0.7)');
+    await capture(client, path.join(capturesRoot, 'iphone-12-fallen-keep-reduced.png'), 'fallen-keep:smithy', 390, 844);
+    await client.send('Network.enable');
+    await client.send('Network.setBlockedURLs', { urls: ['*fallen-keep-ballista.glb*', '*fallen-keep-barrel-stack.glb*', '*fallen-keep-crate*.glb*', '*fallen-keep-lumber.glb*', '*fallen-keep-wheelbarrow.glb*', '*fallen-keep-barrel.glb*'] });
+    await client.send('Page.reload', { ignoreCache: true });
+    await wait(1000);
+    await waitForReady(client);
+    const fallback = await evaluate(client, 'window.__WORLD_AUTHORING_DIAGNOSTICS__()');
+    assert.ok(fallback.fallbacks >= 2, 'Missing new props must retain visible fallbacks.');
+    assert.deepEqual(client.exceptions, [], 'Fallen Keep captures must not throw.');
+    await writeFile(path.join(capturesRoot, 'fallen-keep-dressing-stats.json'), JSON.stringify({ overview, portrait, fallback }, null, 2) + '\n');
+    console.log('Fallen Keep overview, four portraits, Reduced and missing-prop fallback passed.');
+  } else if (highwoodOnly) {
     const assert = (await import('node:assert/strict')).default;
     await evaluate(client, 'window.__WORLD_AUTHORING_GATES__(true)');
     await capture(client, path.join(capturesRoot, 'area2-dressing-overview.png'), 'highwood', 1600, 1000);

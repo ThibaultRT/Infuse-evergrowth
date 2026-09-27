@@ -12,6 +12,7 @@ import { AREA4_SPEC, RIFT_NORTH_Z, area4RiftCutout } from '../area4';
 import keep from '../fallen-keep.json';
 import { A03_A04_TRANSITION } from '../transitions/area4RiftTransition';
 import { clearTransitionApproaches } from '../transitionTerrainCutouts';
+import { FALLEN_KEEP_CLUTTER, FALLEN_KEEP_PARTITIONS, fallenKeepDressing } from '../fallenKeepDressing';
 
 const southGateX = AREA4_SPEC.crossings.fallenKeepLocalX;
 const southGateScale = 1;
@@ -58,6 +59,9 @@ export const AREA_A03_LAYOUT = {
     { name: 'A03_Burnt_Tree_Northwest', prop: 'nature.highwoodBareB', position: [-17, 0, -28], scale: 0.72 },
     { name: 'A03_Burnt_Tree_East', prop: 'nature.highwoodBareA', position: [30, 0, 1], scale: 0.78 },
     { name: 'A03_Pine_Southwest', prop: 'nature.highwoodPineA', position: [-30, 0, southWallZ - 3], scale: 0.7 },
+    ...FALLEN_KEEP_PARTITIONS,
+    ...FALLEN_KEEP_CLUTTER,
+    ...fallenKeepDressing(),
     ...createWallRun({ prefix: 'A03_CurtainWall_East', prop: 'ruin.curtainA', brokenProp: 'ruin.curtainB', brokenEvery: 2, from: [35.5, -23.8], to: [35.5, southWallZ - 9], moduleLength: keep.wall.width, scale: 1.08, alignment: 'start' }),
     ...createWallRun({ prefix: 'A03_CurtainWall_South', prop: 'ruin.curtainB', from: [-22.5, southWallZ], to: [southGateX - southGateHalfWidth, southWallZ], moduleLength: keep.wall.width, scale: 1.08, alignment: 'end' }),
     ...createWallRun({ prefix: 'A03_CurtainWall_South', prop: 'ruin.curtainA', from: [southGateX + southGateHalfWidth, southWallZ], to: [25, southWallZ], moduleLength: keep.wall.width, scale: 1.08, alignment: 'start', startIndex: 3 }),

@@ -27,6 +27,20 @@
   cliff leaves the timber crossing clear. The separate local source is
   `authoring/local/fallen-keep/fallen-keep-landscape.blend`. No new third-party assets
   or licenses are introduced.
+- September 27, 2026 courtyard dressing adds `fallen-keep-ballista.glb`, fitted
+  from Castle Kit's `siege-ballista-demolished.glb` in the same checksummed archive
+  above. `prepare-fallen-keep-dressing.py` preserves its source and creates a
+  separate `authoring/local/fallen-keep/fallen-keep-dressing.blend`.
+- `fallen-keep-barrel-stack.glb` uses `barrel_small_stack.gltf` from the captured
+  [KayKit Dungeon Pack](https://kaylousberg.itch.io/kaykit-dungeon-pack), CC0.
+  `fallen-keep-{barrel,crate,crate-open,lumber,wheelbarrow}.glb` use the existing
+  approved KayKit Medieval Hexagon `prop-*` models; their original license is at
+  `public/assets/world/shared/licenses/kaykit-medieval-hexagon-cc0.txt`.
+  These seven derivatives and the existing `fallen-keep-siege-debris.glb` receive
+  a muted material tint and matte finish through
+  `finish-fallen-keep-dressing.mjs`, with lossless glTF Transform dedup/prune.
+  They embed their textures and retain the source geometry. Original village props
+  and source images are unchanged. Runtime hashes are in the asset manifest.
 
 ## Quaternius
 

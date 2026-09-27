@@ -271,6 +271,33 @@ eastern wall at a 924 x 453 landscape viewport and camera distance 15, and exerc
 saved Reduced/30 FPS and missing-terrain fallback. These browser captures are not a
 substitute for real iPhone performance measurements.
 
+### Fallen Keep courtyard dressing
+
+`src/data/world/fallenKeepDressing.ts` owns the short smithy alley walls, staggered
+barracks passage, south-facing eastern enemy pocket, and named storage/wreckage
+clusters. The pocket contains the existing `area3-uncommon-02` spawn; no spawn IDs,
+rewards or gate rules change. Partitions reuse the existing ruined masonry at a
+smaller uniform scale, so visual placement and collision remain shared. Small
+stones and weeds are cosmetic and collect at walls rather than blocking paths.
+
+The online source review selected CC0 Kenney Castle Kit and KayKit props already
+held in the local source library. No new generated model is required. Reproduce
+the fitted ballista with `scripts/world-assets/prepare-fallen-keep-dressing.py` in
+Blender, then run `node scripts/world-assets/finish-fallen-keep-dressing.mjs
+--tool-root <gltf-transform installation root>`. Promote `ruin.ballistaDebris`,
+`ruin.barrelStack`, `ruin.crate`, `ruin.crateOpen`, `ruin.lumber`,
+`ruin.wheelbarrow`, `ruin.barrel` and `ruin.siegeDebris` together. The finish script
+preserves the warm village originals and supplies muted, matte derivatives for
+the ruined keep.
+
+`authoring:world:capture -- --fallen-keep` makes a focused overview and four
+390×844 portrait captures, including Reduced scale and failed-prop loading checks.
+These are static authoring views, not live gameplay trials. The deterministic
+validator checks all 55 destinations with the runtime navigation graph, seven
+reserved fighting spaces, 3 m clear corridor sections, and a route around the
+enemy pocket wall. Manually check movement through all three routes, enemy/minion
+chase and return, wall occlusion, an offline revisit, and real iPhone frame pacing.
+
 ## Area 4 authoring commands
 
 [area4.md](../area4.md) owns the current design, spatial contract, asset fit,

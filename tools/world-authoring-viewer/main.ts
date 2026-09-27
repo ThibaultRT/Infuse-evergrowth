@@ -192,6 +192,15 @@ function framePreset(preset: string): void {
   } else if (preset === 'fallen-keep:portrait') {
     controls.target.set(73, 0, -13);
     camera.position.set(80, 24, 14);
+  } else if (preset === 'fallen-keep:smithy') {
+    controls.target.set(55, 0.5, -10);
+    camera.position.set(60, 18, 9);
+  } else if (preset === 'fallen-keep:barracks') {
+    controls.target.set(75, 0.5, 14);
+    camera.position.set(81, 19, 33);
+  } else if (preset === 'fallen-keep:east-pocket') {
+    controls.target.set(100, 0.5, -18);
+    camera.position.set(106, 19, 1);
   } else if (preset === 'area4') {
     controls.target.set(36, 0, 50);
     camera.position.set(48, 105, 151);
@@ -286,8 +295,9 @@ async function loadWorld(): Promise<void> {
     const builder = new WorldBuilder(assets, materials);
     const params = new URLSearchParams(location.search);
     const layouts = params.has('minions') || params.has('greenhaven') ? WORLD_LAYOUTS.filter((layout) => layout.id === 'area:A01')
-      : params.has('highwood') ? WORLD_LAYOUTS.filter((layout) => ['area:A02', 'transition:A01-A02', 'transition:A02-A03'].includes(layout.id) && (!params.has('area-only') || layout.kind === 'area')) : WORLD_LAYOUTS;
-    const views = await Promise.all(layouts.map(async (layout) => builder.build(layout, params.has('greenhaven') || params.has('highwood') ? 'runtime' : 'inspection')));
+      : params.has('highwood') ? WORLD_LAYOUTS.filter((layout) => ['area:A02', 'transition:A01-A02', 'transition:A02-A03'].includes(layout.id) && (!params.has('area-only') || layout.kind === 'area'))
+      : params.has('fallen-keep') ? WORLD_LAYOUTS.filter((layout) => ['area:A03', 'transition:A01-A03', 'transition:A02-A03', 'transition:A03-A04'].includes(layout.id)) : WORLD_LAYOUTS;
+    const views = await Promise.all(layouts.map(async (layout) => builder.build(layout, params.has('greenhaven') || params.has('highwood') || params.has('fallen-keep') ? 'runtime' : 'inspection')));
     if (generation !== loadingGeneration) return;
     window.__WORLD_AUTHORING_GATES__ = (open) => {
       for (const view of views) if (view.layout.kind === 'transition') view.setOpen(open);
