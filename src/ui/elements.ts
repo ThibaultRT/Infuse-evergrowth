@@ -26,17 +26,22 @@ app.innerHTML = `
         </div>
         <div id="enemy-affinities" class="enemy-affinities"></div>
       </div>
-      <div class="debug-actions">
-        <button id="stats-button" class="card stats-button" type="button">STATS</button>
-        <button id="spawn-button" class="card stats-button" type="button" title="Reset active respawn cooldowns">SPAWN</button>
-        ${import.meta.env.DEV ? '<button id="debug-unlock-minions" class="card stats-button" type="button">UNLOCK IMP</button>' : ''}
+    </div>
+    <div class="right-hud">
+      <div class="minimap-placeholder" aria-hidden="true"></div>
+      <div class="hud-actions">
+        <div class="debug-actions">
+          <button id="stats-button" class="card stats-button" type="button">STATS</button>
+          <button id="spawn-button" class="card stats-button" type="button" title="Reset active respawn cooldowns">SPAWN</button>
+          ${import.meta.env.DEV ? '<button id="debug-unlock-minions" class="card stats-button" type="button">UNLOCK IMP</button>' : ''}
+        </div>
+        <button id="settings-button" class="settings-button card" type="button" aria-label="Settings" title="Settings">&#9881;</button>
+        <div class="edge-actions">
+          <button id="soul-catcher-button" class="edge-button soul-catcher-button" type="button"><span class="edge-icon soul-catcher-icon"></span><small>SOUL<br>CATCHER</small></button>
+          <button id="inventory-button" class="edge-button" type="button"><span class="edge-icon bag-icon"></span><small>BAG</small></button>
+        </div>
       </div>
     </div>
-    <div class="edge-actions">
-      <button id="soul-catcher-button" class="edge-button soul-catcher-button" type="button"><span class="edge-icon soul-catcher-icon"></span><small>SOUL<br>CATCHER</small></button>
-      <button id="inventory-button" class="edge-button" type="button"><span class="edge-icon bag-icon"></span><small>BAG</small></button>
-    </div>
-    <button id="settings-button" class="settings-button card" type="button" aria-label="Settings" title="Settings">&#9881;</button>
     <div class="camera-distance-control card">
       <input id="camera-distance" type="range" min="10" max="35" step="0.1" aria-label="Camera distance">
       <div class="camera-distance-readout"><span>DIST</span><output id="camera-distance-value" for="camera-distance"></output></div>
