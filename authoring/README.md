@@ -179,11 +179,22 @@ checks route reachability, curved-road/rift clearance, budgets and batch transfo
 
 Area A02 follows the northern woodland in `Layout.png`: darker forest soil, more
 leafless trees than pines, winding stone trails, timber lookouts, rocky northern
-and western edges, and a broken stone riverbank. Its 144 × 48 m playable footprint,
+and western edges, and an irregular planted riverbank. Its 144 × 48 m playable footprint,
 world root, existing encounters, progression and both gate connections are retained.
 `highwood.json` owns the terrain bounds, rock footprints and paths; `highwood.ts`
 provides their pure collision and road values. The adjacent transitions own the
 water and bridge approaches, including the cutouts in Area A02's visual apron.
+
+`highwoodDressing.ts` reserves the sampled curved paths and encounter clearings,
+spaces trees across scatter groups, and arranges understory around accepted trees,
+deadwood and named thickets. Shrubs, grass and mushrooms reuse the promoted Kenney
+Nature Kit assets; dark logs and stumps reuse the supplied Area 4 wood. Small foliage
+uses four runtime instance batches while trees retain individual occlusion fades.
+The `shore` profile in `highwood.json` replaces the old row of pebbles with a low wet
+shelf and unequal planted pockets. Its visual lip lies over the existing blocked
+river margin; bridge openings, river collision and gameplay elevations are unchanged.
+The bank borrows the resident forest textures using matching UVs, without adding an
+image download or duplicating GPU textures.
 
 Run `scripts/world-assets/export-highwood.py` through Blender MCP, setting `__file__`
 to that script's absolute path. Background Blender can run the same script with
@@ -193,6 +204,10 @@ download the Quaternius source documented in `ASSET-LICENSES.md` to
 `authoring/local/highwood/source/CygapExMf5.glb`; the exporter verifies its SHA-256.
 The other source geometry comes from the tracked local KayKit/Kenney archives and
 the already-promoted Greenhaven pines.
+
+For a terrain-only revision, run the exporter with `-- --landscape-only`. This
+updates just `highwood-landscape.glb` and preserves an editable
+`authoring/local/highwood/highwood-landscape.blend`; existing reusable GLBs stay intact.
 
 Promote with:
 
@@ -204,6 +219,9 @@ The capture command adds `area2-target-layout.png` and
 `iphone-12-highwood-trail.png`. `authoring:world:validate` checks all Area 2
 encounters and route destinations remain reachable, walkable ground matches the
 simulation floor, and the landscape stays within four draws / 45k triangles / 4 MiB.
+`authoring:world:capture -- --highwood` isolates Area 2 and its river transitions
+using runtime batching, with overview, trail, both banks, Full/Reduced portrait
+captures and missing-asset fallback checks. It writes `highwood-dressing-stats.json`.
 `authoring:world:smoke-runtime -- --highwood` walks both crossings and the main trail,
 captures portrait views, and checks persisted Reduced/30 FPS and missing-landscape
 fallback. These browser checks do not replace real iPhone profiling.

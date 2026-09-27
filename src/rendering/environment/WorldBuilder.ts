@@ -13,6 +13,7 @@ import { createArea4Ground, createLavaBasin, createArea4LavaLake, createRiftBank
 import { disposeClonedSkeletons } from '../RenderingResourceDisposal';
 import type { WorldAssetKey } from '../../data/world/WorldAssetKeys';
 import { batchWorldDressing } from './WorldDressingInstances';
+import { fitHighwoodBankMaterial } from './HighwoodTerrainView';
 
 export type WorldBuildMode = 'runtime' | 'inspection';
 
@@ -148,6 +149,7 @@ export class WorldBuilder {
       ? (definition.procedural === 'lava-basin' ? createLavaBasin(this.materials.area4) : createArea4LavaLake(this.materials.area4))
       : definition.blockout ? this.createBlockout(definition.blockout) : await this.assets.instantiate(definition.asset, placement.name);
     const failed = Boolean(model.userData.worldAssetFallback);
+    if (!failed && definition.asset === 'terrain.highwood') fitHighwoodBankMaterial(model, this.materials.terrain.forest);
     if (failed && definition.fallbackBlockout) {
       if (model instanceof THREE.Mesh) {
         model.geometry.dispose();

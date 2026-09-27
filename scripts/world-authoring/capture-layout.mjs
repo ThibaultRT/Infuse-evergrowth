@@ -9,13 +9,14 @@ import { availableDebugPort, closeBrowser } from './browser-lifecycle.mjs';
 const repositoryRoot = process.cwd();
 const minionsOnly = process.argv.includes('--minions');
 const greenhavenOnly = process.argv.includes('--greenhaven');
+const highwoodOnly = process.argv.includes('--highwood');
 const area4BridgesOnly = process.argv.includes('--area4-bridges');
 const area4ThroneOnly = process.argv.includes('--area4-throne');
 const area4TerrainOnly = process.argv.includes('--area4-terrain');
 const area4ForestOnly = process.argv.includes('--area4-forest');
 const area4BoundariesOnly = process.argv.includes('--area4-boundaries');
 const viewerPort = 4174;
-const viewerUrl = `http://127.0.0.1:${viewerPort}${minionsOnly ? '/?minions' : greenhavenOnly ? '/?greenhaven' : ''}`;
+const viewerUrl = `http://127.0.0.1:${viewerPort}${minionsOnly ? '/?minions' : greenhavenOnly ? '/?greenhaven' : highwoodOnly ? '/?highwood' : ''}`;
 const capturesRoot = path.join(repositoryRoot, 'authoring', 'generated', 'captures');
 const debugRoot = path.join(repositoryRoot, 'authoring', 'generated', 'debug');
 const edgeCandidates = [
@@ -60,11 +61,16 @@ async function createBrowserTarget(debugPort) {
 class CdpClient {
   nextId = 1;
   pending = new Map();
+  exceptions = [];
+  requests = new Map();
 
   constructor(webSocket) {
     this.socket = webSocket;
     webSocket.addEventListener('message', (event) => {
       const message = JSON.parse(event.data);
+      if (message.method === 'Runtime.exceptionThrown') this.exceptions.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
+      if (message.method === 'Network.requestWillBeSent') this.requests.set(message.params.requestId, message.params.request.url);
+      if (['Network.loadingFinished', 'Network.loadingFailed'].includes(message.method)) this.requests.delete(message.params.requestId);
       if (!message.id) return;
       const pending = this.pending.get(message.id);
       if (!pending) return;
@@ -95,9 +101,12 @@ async function waitForReady(client) {
   const deadline = Date.now() + 90000;
   while (Date.now() < deadline) {
     if (await evaluate(client, 'window.__WORLD_AUTHORING_READY__ === true')) return;
+    const error = await evaluate(client, 'document.querySelector("#status.error")?.textContent');
+    if (error) throw new Error(`World authoring viewer failed: ${error}`);
     await wait(250);
   }
-  throw new Error('World authoring viewer did not become ready.');
+  const status = await evaluate(client, '({ status: document.querySelector("#status")?.textContent, url: location.href, ready: document.readyState })');
+  throw new Error(`World authoring viewer did not become ready: ${JSON.stringify(status)} ${client.exceptions.join('\n')} Pending: ${JSON.stringify([...client.requests.values()])}`);
 }
 
 async function capture(client, file, preset, width, height) {
@@ -154,7 +163,29 @@ try {
   await Promise.all([client.send('Page.enable'), client.send('Runtime.enable')]);
   await waitForReady(client);
 
-  if (greenhavenOnly) {
+  if (highwoodOnly) {
+    const assert = (await import('node:assert/strict')).default;
+    await evaluate(client, 'window.__WORLD_AUTHORING_GATES__(true)');
+    await capture(client, path.join(capturesRoot, 'area2-dressing-overview.png'), 'highwood', 1600, 1000);
+    const overview = await evaluate(client, 'window.__WORLD_AUTHORING_DIAGNOSTICS__()');
+    assert.equal(overview.fallbacks, 0, 'All Highwood assets must load.');
+    assert.equal(overview.batches, 4, 'The four small foliage assets should share four instance batches.');
+    for (const preset of ['portrait', 'shore', 'east-shore']) await capture(client, path.join(capturesRoot, `iphone-12-highwood-${preset}.png`), `highwood:${preset}`, 390, 844);
+    const portrait = await evaluate(client, 'window.__WORLD_AUTHORING_DIAGNOSTICS__()');
+    await evaluate(client, 'window.__WORLD_AUTHORING_DIAGNOSTICS__(0.7)');
+    await capture(client, path.join(capturesRoot, 'iphone-12-highwood-shore-reduced.png'), 'highwood:shore', 390, 844);
+    await writeFile(path.join(capturesRoot, 'highwood-dressing-stats.json'), JSON.stringify({ overview, portrait }, null, 2) + '\n');
+    await client.send('Network.enable');
+    await client.send('Network.setBlockedURLs', { urls: ['*highwood-landscape.glb*', '*greenhaven-grass-patch.glb*', '*greenhaven-shrub-*.glb*', '*greenhaven-mushrooms.glb*', '*area4-charred-log.glb*', '*area4-charred-stump.glb*'] });
+    // Failure injection targets A02; neighbouring bridge assets were verified above.
+    await client.send('Page.navigate', { url: `${viewerUrl}&area-only` });
+    await wait(1000);
+    await waitForReady(client);
+    const fallback = await evaluate(client, 'window.__WORLD_AUTHORING_DIAGNOSTICS__()');
+    assert.ok(fallback.fallbacks >= overview.instances, 'Missing dressing must retain its fallback roots.');
+    await writeFile(path.join(capturesRoot, 'highwood-dressing-stats.json'), JSON.stringify({ overview, portrait, fallback }, null, 2) + '\n');
+    console.log(`Highwood: ${overview.instances} foliage placements in ${overview.batches} batches; overview, portrait banks, Reduced and missing-asset fallback passed.`);
+  } else if (greenhavenOnly) {
     const assert = (await import('node:assert/strict')).default;
     await capture(client, path.join(capturesRoot, 'area1-dressing-overview.png'), 'greenhaven', 1280, 1100);
     const overview = await evaluate(client, 'window.__WORLD_AUTHORING_DIAGNOSTICS__()');

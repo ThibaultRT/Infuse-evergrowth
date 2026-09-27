@@ -180,6 +180,12 @@ function framePreset(preset: string): void {
   } else if (preset === 'highwood:portrait') {
     controls.target.set(18, 0, -60);
     camera.position.set(27, 23, -36);
+  } else if (preset === 'highwood:shore') {
+    controls.target.set(23, 0, -40.5);
+    camera.position.set(29, 19, -19);
+  } else if (preset === 'highwood:east-shore') {
+    controls.target.set(91, 0, -41);
+    camera.position.set(98, 19, -18);
   } else if (preset === 'fallen-keep') {
     controls.target.set(72, 0, -1);
     camera.position.set(99, 83, 80);
@@ -279,8 +285,9 @@ async function loadWorld(): Promise<void> {
     const materials = await createWorldMaterials(assets);
     const builder = new WorldBuilder(assets, materials);
     const params = new URLSearchParams(location.search);
-    const layouts = params.has('minions') || params.has('greenhaven') ? WORLD_LAYOUTS.filter((layout) => layout.id === 'area:A01') : WORLD_LAYOUTS;
-    const views = await Promise.all(layouts.map(async (layout) => builder.build(layout, params.has('greenhaven') ? 'runtime' : 'inspection')));
+    const layouts = params.has('minions') || params.has('greenhaven') ? WORLD_LAYOUTS.filter((layout) => layout.id === 'area:A01')
+      : params.has('highwood') ? WORLD_LAYOUTS.filter((layout) => ['area:A02', 'transition:A01-A02', 'transition:A02-A03'].includes(layout.id) && (!params.has('area-only') || layout.kind === 'area')) : WORLD_LAYOUTS;
+    const views = await Promise.all(layouts.map(async (layout) => builder.build(layout, params.has('greenhaven') || params.has('highwood') ? 'runtime' : 'inspection')));
     if (generation !== loadingGeneration) return;
     window.__WORLD_AUTHORING_GATES__ = (open) => {
       for (const view of views) if (view.layout.kind === 'transition') view.setOpen(open);

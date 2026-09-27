@@ -12,6 +12,7 @@ import hashlib
 import random
 import re
 import struct
+import sys
 import zipfile
 from mathutils import Vector
 
@@ -184,12 +185,30 @@ for mass in spec['rockMasses']:
         phase=rng.random()*math.tau
         rock(x+math.cos(phase)*radius*.38,z+math.sin(phase)*radius*.38,radius*.59,height*rng.uniform(.35,.72))
 
-# Small broken stones soften the straight chunk edge without obstructing crossings.
-for i in range(143):
-    x=-72+i
-    if path_distance(x,g['maxZ']-.2)<1.8:
+# A shallow, irregular wet shelf hides the ruler-straight river cutout. It is
+# cosmetic inside the existing water barrier; usable land and both ramps stay flat.
+# Keep a separate RNG so changing the bank never reshuffles the forest floor.
+shore_rng = random.Random(spec['seed'] + 81)
+shore = spec['shore']
+bank = Batch('A02_SoftRiverbank')
+shore_points = []
+for (ax, az), (bx, bz) in zip(shore['edge'], shore['edge'][1:]):
+    steps = math.ceil((bx - ax) / .85)
+    for step in range(steps):
+        t = step / steps
+        # Smooth broad shelves with restrained small-scale erosion.
+        u = t*t*(3-2*t)
+        shore_points.append((ax+(bx-ax)*t, az+(bz-az)*u+shore_rng.uniform(-.13,.13)))
+shore_points.append(tuple(shore['edge'][-1]))
+def bank_section(x, edge):
+    return [(x, .009, shore['landZ']), (x, .018, 18),
+            (x, .12, 18.5), (x, .17, edge-.8), (x, .08, edge), (x, -.15, edge+.65)]
+for a,b in zip(shore_points,shore_points[1:]):
+    if any(abs((a[0]+b[0])/2-center) < half_width for center,half_width in shore['crossings']):
         continue
-    rock(x+rng.uniform(-.25,.25),g['maxZ']+rng.uniform(-.22,.22),rng.uniform(.25,.58),rng.uniform(.25,.65))
+    left, right = bank_section(*a), bank_section(*b)
+    for row in range(5):
+        bank.face([left[row], left[row+1], right[row+1], right[row]], '626c50')
 
 for _ in range(3400):
     x,z = rng.uniform(-72,73),rng.uniform(-24,17.5)
@@ -203,8 +222,29 @@ for _ in range(3400):
         plants.face(points,tint)
         plants.face(list(reversed(points)),tint)
 
-landscape=[batch.finish() for batch in [stonework,cliffs,plants]]
+landscape=[batch.finish() for batch in [stonework,cliffs,plants,bank]]
+# The production view borrows the already-loaded forest maps. Match its UV frame
+# exactly so the inland edge blends into the primary terrain without another image.
+bank_mesh = landscape[-1].data
+uv = bank_mesh.uv_layers.new(name='ForestGroundUV')
+for loop in bank_mesh.loops:
+    x, minus_z, _ = bank_mesh.vertices[loop.vertex_index].co
+    # Blender's glTF exporter flips V on export.
+    uv.data[loop.index].uv = (x/156+.5, .5+(-minus_z+3)/54)
+colors = bank_mesh.color_attributes.get('Color')
+bank_tints = ['626c50', '626c50', '747b5e', '939077', '7d7a64', '414b3d']
+for face in bank_mesh.polygons:
+    row = face.index % 5
+    for corner, loop_index in enumerate(face.loop_indices):
+        colors.data[loop_index].color = color(bank_tints[row + (1 if corner in (1, 2) else 0)])
 export('highwood-landscape.glb',landscape)
+
+if '--landscape-only' in sys.argv:
+    os.makedirs(LOCAL, exist_ok=True)
+    source_file = os.path.join(LOCAL, 'highwood-landscape.blend')
+    bpy.data.libraries.write(source_file, {scene}, fake_user=True, compress=True)
+    print(json.dumps({'scene': scene.name, 'source': source_file, 'exports': exports}))
+    sys.exit(0)
 
 # Extract only model dependencies and license text into the ignored source library.
 source_root=os.path.join(LOCAL,'source')
