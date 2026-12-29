@@ -30,6 +30,9 @@ import { createWorldMaterials, applyWorldMaterialQuality, disposeWorldMaterials 
 import { WorldBuilder } from '../rendering/environment/WorldBuilder';
 import { createLayoutVisualProvider } from '../rendering/environment/LayoutVisualProvider';
 import { MinionPresentation } from '../rendering/MinionPresentation';
+import { PostStack } from '../rendering/PostStack';
+import { SkyDome } from '../rendering/SkyDome';
+import { atmosphereForArea } from '../rendering/Atmosphere';
 
 export class Game {
   private started = false;
@@ -46,10 +49,13 @@ export class Game {
     const minionIdle = new MinionIdleController();
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x93b8cf);
     scene.fog = new THREE.Fog(0x93b8cf, 42, 82);
     const camera = new THREE.PerspectiveCamera(48, innerWidth / innerHeight, 0.1, 180);
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     let rendererContextAvailable = true;
     lifetime.listen(renderer.domElement, 'webglcontextlost', (event) => {
       event.preventDefault();
@@ -83,7 +89,22 @@ export class Game {
     const hemisphere = new THREE.HemisphereLight(0xdaf2ff, 0x51613f, 2.2);
     scene.add(hemisphere);
     const sun = new THREE.DirectionalLight(0xfff0d2, 2.8);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    sun.shadow.camera.near = 1;
+    sun.shadow.camera.far = 60;
+    sun.shadow.camera.left = -16;
+    sun.shadow.camera.right = 16;
+    sun.shadow.camera.top = 16;
+    sun.shadow.camera.bottom = -16;
+    sun.shadow.bias = -0.0004;
+    sun.shadow.normalBias = 0.03;
+    sun.shadow.camera.updateProjectionMatrix();
     scene.add(sun, sun.target);
+    const skyDome = new SkyDome();
+    scene.add(skyDome.mesh);
+    const postStack = new PostStack(renderer, scene, camera);
+    postStack.setQuality(renderingQuality.renderScale);
 
     let currentAreaId = gameplay.currentAreaId;
     const heroView = new HeroView();
@@ -103,20 +124,23 @@ export class Game {
     const environmentOcclusion = new EnvironmentOcclusionManager(camera);
 
     function syncLighting(): void {
-      const area = areaById(currentAreaId);
-      const sunlit = area.environmentTheme === 'sunlit-meadow';
-      const sky = sunlit ? 0xadd8e6 : 0x93b8cf;
-      scene.background = new THREE.Color(sky);
-      scene.fog = new THREE.Fog(sky, sunlit ? 48 : 42, sunlit ? 88 : 82);
-      hemisphere.color.setHex(sunlit ? 0xe9f8ff : 0xdaf2ff);
-      hemisphere.groundColor.setHex(sunlit ? 0x567044 : 0x51613f);
-      hemisphere.intensity = sunlit ? 2.45 : 2.2;
-      sun.color.setHex(sunlit ? 0xfff2cc : 0xfff0d2);
-      sun.intensity = sunlit ? 3.1 : 2.8;
-      sun.position.set(area.originX - 12, 22, area.originZ + 8);
-      sun.target.position.set(area.originX, 0, area.originZ);
+      const atmosphere = atmosphereForArea(currentAreaId);
+      scene.fog = new THREE.Fog(atmosphere.fogColor, atmosphere.fogNear, atmosphere.fogFar);
+      skyDome.setStops(atmosphere.skyTop, atmosphere.skyHorizon);
+      postStack.setGrade(atmosphere.gradeTint, atmosphere.gradeStrength);
+      hemisphere.color.setHex(atmosphere.hemisphereSky);
+      hemisphere.groundColor.setHex(atmosphere.hemisphereGround);
+      hemisphere.intensity = atmosphere.hemisphereIntensity;
+      sun.color.setHex(atmosphere.sunColor);
+      sun.intensity = atmosphere.sunIntensity;
+    }
+
+    function updateSunFollow(): void {
+      sun.position.set(hero.position.x - 12, 22, hero.position.z + 8);
+      sun.target.position.set(hero.position.x, 0, hero.position.z);
     }
     syncLighting();
+    updateSunFollow();
     cameraController.snapToHero();
 
     const entities = SPAWNS.map((spawn) => new SpawnPresentation(spawn, { runtime: gameplay, state: save, souls: soulCatcher, scene, host: ui.world, effects, worldUi }));
@@ -156,6 +180,7 @@ export class Game {
     function applyRenderingQuality(next: RenderingQualitySettings): void {
       renderingQuality = next;
       saveRenderingQuality(next);
+      postStack.setQuality(next.renderScale);
       void worldMaterials.then((materials) => applyWorldMaterialQuality(materials, renderingQuality.renderScale));
       resizeViewport();
       ui.rendererStats.classList.toggle('visible', import.meta.env.DEV && next.showStats);
@@ -211,6 +236,7 @@ export class Game {
       camera.updateProjectionMatrix();
       renderer.setSize(width, height);
       renderer.setPixelRatio(effectivePixelRatio(renderingQuality));
+      postStack.setSize(width, height, effectivePixelRatio(renderingQuality));
     }
     lifetime.listen(window, 'resize', resizeViewport);
     lifetime.listen(window.visualViewport, 'resize', resizeViewport);
@@ -258,7 +284,11 @@ export class Game {
       updateHud();
       worldUi.update(dt);
       effects.update(dt);
-      if (rendererContextAvailable) renderer.render(scene, camera);
+      if (rendererContextAvailable) {
+        skyDome.follow(camera.position);
+        updateSunFollow();
+        postStack.render(dt);
+      }
       if (import.meta.env.DEV && renderingQuality.showStats) {
         statsFrames += 1;
         const elapsed = now - statsStartedAt;
@@ -289,6 +319,7 @@ export class Game {
       visualStreaming.dispose(); entities.forEach((entity) => entity.dispose());
       minionPresentation.dispose(); heroView.dispose(); effects.dispose(); worldUi.dispose();
       void worldMaterials.then((materials) => { disposeWorldMaterials(materials); worldAssetLibrary.dispose(); });
+      postStack.dispose(); skyDome.dispose();
       renderer.dispose(); renderer.domElement.remove(); scene.clear();
     };
   }
