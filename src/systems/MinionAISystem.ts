@@ -79,7 +79,7 @@ export class MinionAISystem {
         continue;
       }
       intent.mode = 'moving';
-      while (intent.waypoint < intent.path.length && Math.hypot(intent.path[intent.waypoint].x - minion.position.x, intent.path[intent.waypoint].z - minion.position.z) < .35) intent.waypoint++;
+      while (intent.waypoint < intent.path.length && this.canAdvanceWaypoint(minion, intent)) intent.waypoint++;
       const waypoint = intent.path[intent.waypoint];
       if (!waypoint || !this.runtime.moveMinion(minion, waypoint, heroSpeed(minion.stats) * dt)) intent.stuckFor += dt;
       else if (Math.hypot(minion.position.x - intent.lastX, minion.position.z - intent.lastZ) > .1) intent.stuckFor = 0;
@@ -87,6 +87,15 @@ export class MinionAISystem {
       if (intent.stuckFor > 1.5) { intent.seekAfter = 0; intent.stuckFor = 0; }
     }
     return attacks;
+  }
+
+  private canAdvanceWaypoint(minion: SavedMinion, intent: Intent): boolean {
+    const current = intent.path[intent.waypoint];
+    if (Math.hypot(current.x - minion.position.x, current.z - minion.position.z) >= .35) return false;
+    const next = intent.path[intent.waypoint + 1];
+    if (!next) return true;
+    if (!this.runtime.navigation.valid(minion.areaId, next, this.state.unlockedAreas)) return true;
+    return this.runtime.navigation.directlyReachable(minion.areaId, minion.position, next, this.state.unlockedAreas);
   }
 
   private attack(minion: SavedMinion, intent: Intent, target: RuntimeSpawn): MinionAttack[] {
