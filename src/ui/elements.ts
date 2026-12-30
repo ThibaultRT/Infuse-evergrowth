@@ -22,9 +22,11 @@ app.innerHTML = `
             <div class="hp-label"><span>HP</span><span id="hp-text">20 / 20</span></div>
             <div class="bar"><span id="hp-bar"></span></div>
           </div>
-          <div class="hand-hud"><span id="hand1-stat"></span><span id="orbit1-stat"></span><span id="orbit2-stat"></span><span id="orbit3-stat"></span></div>
+          <div class="stats-side">
+            <div class="hand-hud"><span id="hand1-stat"></span><span id="orbit1-stat"></span><span id="orbit2-stat"></span><span id="orbit3-stat"></span></div>
+            <div id="enemy-affinities" class="enemy-affinities"></div>
+          </div>
         </div>
-        <div id="enemy-affinities" class="enemy-affinities"></div>
       </div>
     </div>
     <div class="right-hud">
