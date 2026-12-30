@@ -32,7 +32,8 @@ import { createLayoutVisualProvider } from '../rendering/environment/LayoutVisua
 import { MinionPresentation } from '../rendering/MinionPresentation';
 import { PostStack } from '../rendering/PostStack';
 import { SkyDome } from '../rendering/SkyDome';
-import { atmosphereForArea } from '../rendering/Atmosphere';
+import { AtmosphereTransition } from '../rendering/AtmosphereTransition';
+import type { AreaAtmosphere } from '../rendering/Atmosphere';
 
 export class Game {
   private started = false;
@@ -49,7 +50,8 @@ export class Game {
     const minionIdle = new MinionIdleController();
 
     const scene = new THREE.Scene();
-    scene.fog = new THREE.Fog(0x93b8cf, 42, 82);
+    const fog = new THREE.Fog(0x93b8cf, 42, 82);
+    scene.fog = fog;
     const camera = new THREE.PerspectiveCamera(48, innerWidth / innerHeight, 0.1, 180);
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -123,9 +125,10 @@ export class Game {
     });
     const environmentOcclusion = new EnvironmentOcclusionManager(camera);
 
-    function syncLighting(): void {
-      const atmosphere = atmosphereForArea(currentAreaId);
-      scene.fog = new THREE.Fog(atmosphere.fogColor, atmosphere.fogNear, atmosphere.fogFar);
+    function applyAtmosphere(atmosphere: AreaAtmosphere): void {
+      fog.color.setHex(atmosphere.fogColor);
+      fog.near = atmosphere.fogNear;
+      fog.far = atmosphere.fogFar;
       skyDome.setStops(atmosphere.skyTop, atmosphere.skyHorizon);
       postStack.setGrade(atmosphere.gradeTint, atmosphere.gradeStrength);
       hemisphere.color.setHex(atmosphere.hemisphereSky);
@@ -134,12 +137,12 @@ export class Game {
       sun.color.setHex(atmosphere.sunColor);
       sun.intensity = atmosphere.sunIntensity;
     }
+    const atmosphereTransition = new AtmosphereTransition(currentAreaId, applyAtmosphere);
 
     function updateSunFollow(): void {
       sun.position.set(hero.position.x - 12, 22, hero.position.z + 8);
       sun.target.position.set(hero.position.x, 0, hero.position.z);
     }
-    syncLighting();
     updateSunFollow();
     cameraController.snapToHero();
 
@@ -167,7 +170,7 @@ export class Game {
 
     function syncAreaVisibility(): void {
       entities.forEach((entity) => entity.syncAreaVisibility());
-      syncLighting();
+      atmosphereTransition.setArea(currentAreaId);
     }
 
     const respawnIndicators = new RespawnIndicators(entities, ui.world, save, worldUi);
@@ -285,6 +288,7 @@ export class Game {
       worldUi.update(dt);
       effects.update(dt);
       if (rendererContextAvailable) {
+        atmosphereTransition.update(dt);
         skyDome.follow(camera.position);
         updateSunFollow();
         postStack.render(dt);
