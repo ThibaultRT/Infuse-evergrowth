@@ -146,7 +146,7 @@ export class Game {
     updateSunFollow();
     cameraController.snapToHero();
 
-    const entities = SPAWNS.map((spawn) => new SpawnPresentation(spawn, { runtime: gameplay, state: save, souls: soulCatcher, scene, host: ui.world, effects, worldUi }));
+    const entities = SPAWNS.map((spawn) => new SpawnPresentation(spawn, { runtime: gameplay, state: save, souls: soulCatcher, scene, host: ui.world, effects, worldUi, areaIsMounted: (areaId) => visualStreaming.areaIsMounted(areaId) }));
 
     const gateEntities = WORLD_CONNECTIONS.map((gate) => new GatePresentation(gate, save.unlockedAreas));
 
@@ -202,12 +202,18 @@ export class Game {
     }
 
     function syncEnemyPresentations(): void {
+      const pending: SpawnPresentation[] = [];
       for (const entity of entities) {
         const areaRelevant = visualStreaming.areaIsMounted(entity.def.areaId);
         const limit = entity.presentationActive ? VISUAL_STREAMING.enemyDeactivateDistance : VISUAL_STREAMING.enemyActivateDistance;
         const required = entity.deathPresentationRemaining > 0;
-        entity.setPresentationActive(areaRelevant && (required || entity.distanceToHero() <= limit));
+        const active = areaRelevant && (required || entity.distanceToHero() <= limit);
+        if (!active) entity.setPresentationActive(false);
+        else if (!entity.presentationActive) pending.push(entity);
       }
+      if (pending.length > VISUAL_STREAMING.enemyActivationBudgetPerFrame) pending.sort((left, right) => left.distanceToHero() - right.distanceToHero());
+      const count = Math.min(pending.length, VISUAL_STREAMING.enemyActivationBudgetPerFrame);
+      for (let index = 0; index < count; index++) pending[index].setPresentationActive(true);
     }
 
     function updateGates(dt: number): void {
@@ -217,7 +223,7 @@ export class Game {
     function updateTargetUi(): void {
       for (const entity of entities) {
         if (!entity.presentationActive || !entity.alive) {
-          entity.targetUi.style.visibility = 'hidden';
+          if (entity.targetUi.style.visibility !== 'hidden') entity.targetUi.style.visibility = 'hidden';
           continue;
         }
         worldUi.project(entity.root.position, entity.targetUi, entity.def.tier === 'crystal' ? 2.05 : 3.05);
@@ -279,7 +285,7 @@ export class Game {
       visualStreaming.update(currentAreaId, gameplay.hero.position);
       syncEnemyPresentations();
       updateGates(dt);
-      entities.forEach((entity) => entity.syncTransform());
+      entities.forEach((entity) => { if (entity.presentationActive) entity.syncTransform(); });
       entities.forEach((entity) => entity.updateView(dt));
       cameraController.update(dt, now);
       minionPresentation.update(dt, Object.values(save.minions.unlockedSlots).some(Boolean), save.minions.roster, gameplay.hero.position, (id) => !minionsPaused && session.minionAI.mode(id) === 'moving');

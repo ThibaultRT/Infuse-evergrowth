@@ -149,6 +149,7 @@
     "destinationMountMeters": 20,
     "destinationUnmountMeters": 30,
     "enemyActivateMeters": 46,
-    "enemyDeactivateMeters": 54
+    "enemyDeactivateMeters": 54,
+    "enemyActivationBudgetPerFrame": 2
   }
 }

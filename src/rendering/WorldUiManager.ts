@@ -13,10 +13,13 @@ export class WorldUiManager {
   project(position: THREE.Vector3, element: HTMLElement, yOffset = 0): boolean {
     this.projected.copy(position); this.projected.y += yOffset; this.projected.project(this.camera);
     const shown = this.projected.z >= -1 && this.projected.z <= 1 && this.projected.x >= -1.08 && this.projected.x <= 1.08 && this.projected.y >= -1.08 && this.projected.y <= 1.08;
-    element.style.visibility = shown ? 'visible' : 'hidden';
+    const visibility = shown ? 'visible' : 'hidden';
+    if (element.style.visibility !== visibility) element.style.visibility = visibility;
     if (!shown) return false;
-    element.style.left = `${(this.projected.x * .5 + .5) * this.canvas.clientWidth}px`;
-    element.style.top = `${(-this.projected.y * .5 + .5) * this.canvas.clientHeight}px`;
+    const left = `${(this.projected.x * .5 + .5) * this.canvas.clientWidth}px`;
+    const top = `${(-this.projected.y * .5 + .5) * this.canvas.clientHeight}px`;
+    if (element.style.left !== left) element.style.left = left;
+    if (element.style.top !== top) element.style.top = top;
     return true;
   }
 

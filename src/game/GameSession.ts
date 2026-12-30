@@ -8,6 +8,7 @@ import { ProgressionSystem } from '../systems/ProgressionSystem';
 import { RespawnSystem } from '../systems/RespawnSystem';
 import { SoulCatcherSystem } from '../systems/SoulCatcherSystem';
 import { createProgressionSnapshot, type ProgressionSnapshot } from '../systems/ProgressionSnapshot';
+import { createProgressionHudProjection, type ProgressionHudProjection } from '../systems/HudProjection';
 import { MinionSystem } from '../systems/MinionSystem';
 import { MinionAISystem } from '../systems/MinionAISystem';
 import { statTotal } from '../domain/stats/StatSources';
@@ -114,6 +115,10 @@ export class GameSession {
       return { mode: this.minionsPaused ? 'paused' : this.minionAI.mode(id), target: target?.alive
         ? { id: target.id, tier: target.definition.tier, hp: target.hp, maxHp: target.maxHp } : null };
     });
+  }
+
+  progressionHudSnapshot(): ProgressionHudProjection {
+    return createProgressionHudProjection(this.state, this.soulCatcher.available);
   }
 
   update(dt: number, movement: Readonly<{ x: number; y: number }>, elapsedSeconds = dt, minionsPaused = false): void {
@@ -276,7 +281,7 @@ export class GameSession {
       this.respawns.reroll(spawn, definition);
       this.revive(definition); count++;
     }
-    this.persist(true);
+    if (count > 0) this.persist(true);
     return count;
   }
 }

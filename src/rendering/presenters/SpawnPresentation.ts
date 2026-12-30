@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { TIER_CONFIG, areaById } from '../../config';
+import { TIER_CONFIG, VISUAL_STREAMING, areaById } from '../../config';
 import type { CombatAffinity, DamageType, SpawnDefinition, TierConfig, WeaponSlotId, SaveData } from '../../types';
 import { makeTierRing } from '../../visuals';
 import { CrystalView } from '../CrystalView';
@@ -10,7 +10,7 @@ import type { EffectManager } from '../EffectManager';
 import type { WorldUiManager } from '../WorldUiManager';
 import { formatRewardAmount, lootIcon, weaponCombatIcon, WEAPON_DAMAGE_TEXT_OFFSET } from './CombatLabels';
 
-type SpawnPresentationContext = { runtime: GameplayRuntime; state: SaveData; souls: SoulCatcherSystem; scene: THREE.Scene; host: HTMLElement; effects: EffectManager; worldUi: WorldUiManager };
+type SpawnPresentationContext = { runtime: GameplayRuntime; state: SaveData; souls: SoulCatcherSystem; scene: THREE.Scene; host: HTMLElement; effects: EffectManager; worldUi: WorldUiManager; areaIsMounted: (areaId: number) => boolean };
 
 export class SpawnPresentation {
   readonly config: TierConfig;
@@ -40,8 +40,6 @@ export class SpawnPresentation {
     this.healthValue.className = 'world-hp-value';
     this.healthBar.append(this.healthFill, this.healthValue);
     this.targetUi.append(this.lootLabel, this.healthBar);
-    this.renderLoot();
-    this.renderHealth();
     this.syncAreaVisibility();
   }
 
@@ -60,6 +58,7 @@ export class SpawnPresentation {
       this.context.scene.add(this.root);
       this.context.host.append(this.targetUi);
       this.syncTransform();
+      this.renderLoot();
       this.renderHealth();
     } else {
       this.root.removeFromParent();
@@ -73,6 +72,7 @@ export class SpawnPresentation {
     this.syncAreaVisibility();
   }
   renderLoot(): void {
+    if (!this.presentationActive) return;
     const reward = this.context.state.spawns[this.def.id].roll.reward;
     const loot = reward.stat;
     this.lootLabel.className = `world-loot ${loot}`;
@@ -81,6 +81,7 @@ export class SpawnPresentation {
   }
 
   renderHealth(): void {
+    if (!this.presentationActive) return;
     const hp = Math.max(0, this.hp);
     this.healthFill.style.width = `${(hp / this.maxHp) * 100}%`;
     this.healthValue.textContent = String(Math.ceil(hp));
@@ -95,6 +96,7 @@ export class SpawnPresentation {
 
   presentRespawn(): void {
     this.deathPresentationRemaining = 0;
+    if (!this.presentationActive) return;
     this.crystalView?.reset();
     this.renderLoot();
     this.renderHealth();
@@ -102,19 +104,26 @@ export class SpawnPresentation {
     this.syncAreaVisibility();
   }
 
-  resetAfterHeroDefeat(): void { this.renderHealth(); this.syncTransform(); }
+  resetAfterHeroDefeat(): void { if (this.presentationActive) { this.renderHealth(); this.syncTransform(); } }
   distanceToHero(): number { return this.context.runtime.distanceFromHero(this.state.position); }
 
+  private ensurePresentationActive(): boolean {
+    if (this.presentationActive) return true;
+    if (!this.context.areaIsMounted(this.def.areaId) || this.distanceToHero() > VISUAL_STREAMING.enemyActivateDistance) return false;
+    this.setPresentationActive(true);
+    return true;
+  }
+
   presentDamage(amount: number, type: DamageType, itemId: string, slot: WeaponSlotId): void {
+    if (!this.ensurePresentationActive()) return;
     this.renderHealth();
-    if (!this.presentationActive) return;
     this.context.effects.impact(this.root.position, type);
     this.enemyView?.playHit();
     this.context.worldUi.addCombatText(this.root.position.clone().add(new THREE.Vector3(0, 2.8, 0)), `<span>-${Math.round(amount)}</span>${weaponCombatIcon(itemId)}`, false, WEAPON_DAMAGE_TEXT_OFFSET[slot]);
   }
 
   presentDefeat(): void {
-    if (!this.presentationActive) return;
+    if (!this.ensurePresentationActive()) return;
     this.enemyView?.playDeath();
     this.crystalView?.playDeath();
     this.deathPresentationRemaining = this.crystalView ? .45 : 1.1;
