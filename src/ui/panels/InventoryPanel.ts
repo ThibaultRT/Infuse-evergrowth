@@ -1,7 +1,8 @@
 import { ui } from '../elements';
 import { heartIcon, heartRegenIcon, damageTypeIcon, damageTypeDefenseIcon } from '../../icons';
-import type { EquipmentSlotId } from '../../types';
+import type { WeaponSlotId } from '../../types';
 import type { ProgressionSnapshot, EquipmentSnapshot } from '../../systems/ProgressionSnapshot';
+import type { ProgressionHudProjection } from '../../systems/HudProjection';
 import { equipmentIcon } from '../../equipment-icons';
 import { SLOT_LABELS } from './PanelFormatting';
 const RARITY_ORDER = ['legendary', 'epic', 'rare', 'uncommon', 'common'] as const;
@@ -18,14 +19,22 @@ function sortInventoryItems(items: EquipmentSnapshot[]): EquipmentSnapshot[] {
   });
 }
 
-export function renderProgressionHud(snapshot: ProgressionSnapshot): void {
-  const { items: inventoryItems, slots } = snapshot.equipment;
-  ui.soulCatcherButton.classList.toggle('locked', !snapshot.soulCatcher.available);
+const quickSlotContent = new WeakMap<HTMLElement, string>();
+const soulCatcherLocked = new WeakMap<HTMLElement, boolean>();
+
+export function renderProgressionHud(snapshot: ProgressionHudProjection): void {
+  const locked = !snapshot.soulCatcherAvailable;
+  if (soulCatcherLocked.get(ui.soulCatcherButton) !== locked) {
+    ui.soulCatcherButton.classList.toggle('locked', locked);
+    soulCatcherLocked.set(ui.soulCatcherButton, locked);
+  }
   ui.quickSlots.forEach((slotEl) => {
-    const slot = slotEl.dataset.slot as EquipmentSlotId;
-    const itemId = slots.find((entry) => entry.slot === slot)?.itemId;
-    const item = itemId ? inventoryItems[itemId]?.definition : undefined;
-    slotEl.innerHTML = item ? `<span>${SLOT_LABELS[slot]}</span>${damageTypeIcon(item.damageType, 19)}` : `<span>${SLOT_LABELS[slot]}</span>`;
+    const slot = slotEl.dataset.slot as WeaponSlotId;
+    const item = snapshot.quickSlots[slot];
+    const html = item ? `<span>${SLOT_LABELS[slot]}</span>${damageTypeIcon(item.damageType, 19)}` : `<span>${SLOT_LABELS[slot]}</span>`;
+    if (quickSlotContent.get(slotEl) === html) return;
+    slotEl.innerHTML = html;
+    quickSlotContent.set(slotEl, html);
   });
 }
 

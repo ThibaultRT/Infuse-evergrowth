@@ -11,6 +11,7 @@ export function mountGameUi(session: GameSession, quality: { current: () => Rend
   const lifetime = new Lifetime();
   const { commands, events } = session;
   const readSnapshot = (): ReturnType<GameSession['progressionSnapshot']> => session.progressionSnapshot();
+  const readHudSnapshot = (): ReturnType<GameSession['progressionHudSnapshot']> => session.progressionHudSnapshot();
   const refreshStats = (): void => renderStats(readSnapshot());
   let minionCountdownTimer: number | null = null;
   function setStatsPanel(open: boolean): void {
@@ -207,32 +208,38 @@ export function mountGameUi(session: GameSession, quality: { current: () => Rend
   });
 
 
-  // Coalesce consequences of one command/defeat into one detached snapshot.
   let refreshScheduled = false;
   const refreshProgression = (): void => {
     if (refreshScheduled) return;
     refreshScheduled = true;
     lifetime.frame(() => {
       refreshScheduled = false;
+      const hudSnapshot = readHudSnapshot();
+      renderProgressionHud(hudSnapshot);
+      if (hudSnapshot.highestUnlockedSoulLayer < selectedSoulLayer) { selectedSoulLayer = 1; selectedSoulNode = null; }
+      if (ui.debugUnlockMinions && ui.debugUnlockMinions.hidden !== hudSnapshot.hasUnlockedMinionSlots) ui.debugUnlockMinions.hidden = hudSnapshot.hasUnlockedMinionSlots;
+      const statsOpen = ui.statsPanel.classList.contains('visible');
+      const inventoryOpen = ui.inventoryPanel.classList.contains('visible');
+      const soulCatcherOpen = ui.soulCatcherPanel.classList.contains('visible');
+      const minionsOpen = ui.minionPanel.classList.contains('visible');
+      if (!statsOpen && !inventoryOpen && !soulCatcherOpen && !minionsOpen) return;
       const snapshot = readSnapshot();
-      renderProgressionHud(snapshot);
-      if (!snapshot.soulCatcher.layers.find((layer) => layer.layer === selectedSoulLayer)?.unlocked) { selectedSoulLayer = 1; selectedSoulNode = null; }
-      if (ui.statsPanel.classList.contains('visible')) renderStats(snapshot);
-      if (ui.inventoryPanel.classList.contains('visible')) renderInventory(snapshot);
-      if (ui.inventoryPanel.classList.contains('visible') && inventoryView.view === 'detail') {
+      if (statsOpen) renderStats(snapshot);
+      if (inventoryOpen) renderInventory(snapshot);
+      if (inventoryOpen && inventoryView.view === 'detail') {
         if (snapshot.equipment.items[inventoryView.itemId]) renderItemDetail(snapshot, inventoryView.itemId);
         else showInventoryOverview(inventoryView.overviewScrollTop);
       }
-      if (ui.soulCatcherPanel.classList.contains('visible')) renderSoulCatcher(snapshot, selectedSoulNode, selectedSoulLayer);
-      if (ui.minionPanel.classList.contains('visible')) renderMinions(snapshot);
-      if (ui.debugUnlockMinions) ui.debugUnlockMinions.hidden = snapshot.minions.hasUnlockedSlots;
+      if (soulCatcherOpen) renderSoulCatcher(snapshot, selectedSoulNode, selectedSoulLayer);
+      if (minionsOpen) renderMinions(snapshot);
     });
   };
   for (const event of ['statGained', 'equipmentEquipped', 'equipmentUnequipped', 'weaponAscended', 'heroProgressReset', 'equipmentDropped', 'soulDropped', 'soulNodePurchased', 'soulCatcherReset', 'soulCatcherXpGained', 'soulCatcherLayerUnlocked', 'soulCatcherUnlocked', 'gateUnlocked', 'bossDefeated', 'minionSlotUnlocked', 'minionSummoned', 'minionDamaged', 'minionDefeated', 'minionRespawned', 'minionEquipmentChanged', 'minionProgressed', 'minionInfused'] as const) lifetime.add(events.on(event, refreshProgression));
   lifetime.add(events.on('minionVitalsChanged', () => { if (ui.minionPanel.classList.contains('visible')) refreshProgression(); }));
   renderQualityControls();
-  renderProgressionHud(readSnapshot());
-  if (ui.debugUnlockMinions) ui.debugUnlockMinions.hidden = readSnapshot().minions.hasUnlockedSlots;
+  const initialHudSnapshot = readHudSnapshot();
+  renderProgressionHud(initialHudSnapshot);
+  if (ui.debugUnlockMinions) ui.debugUnlockMinions.hidden = initialHudSnapshot.hasUnlockedMinionSlots;
   return () => {
     lifetime.dispose();
     if (minionCountdownTimer !== null) window.clearInterval(minionCountdownTimer);

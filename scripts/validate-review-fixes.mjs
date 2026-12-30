@@ -15,17 +15,35 @@ try {
   await check('Importing an injected session and persistence does not access browser storage', () => {
     assert.equal(reads, 0); assert.equal('save' in persistence, false);
   });
-  const [{ GameEvents }, { heroSpeed }, { SimulationStepper }, { HudPresenter }, { createHudProjection, equipmentDropCopiesRequired }, { WorldAssetLibrary }, { WorldVisualStreamingManager }, { createLayoutVisualProvider }] = await Promise.all([
+  const [{ GameEvents }, { heroSpeed }, { SimulationStepper }, { HudPresenter }, { createHudProjection, createProgressionHudProjection, equipmentDropCopiesRequired }, { EffectManager }, { WorldAssetLibrary }, { WorldVisualStreamingManager }, { createLayoutVisualProvider }] = await Promise.all([
     vite.ssrLoadModule('/src/game/GameEvents.ts'), vite.ssrLoadModule('/src/systems/HeroStatProjection.ts'),
     vite.ssrLoadModule('/src/game/SimulationStepper.ts'), vite.ssrLoadModule('/src/ui/HudPresenter.ts'),
-    vite.ssrLoadModule('/src/systems/HudProjection.ts'), vite.ssrLoadModule('/src/rendering/environment/WorldAssetLibrary.ts'),
-    vite.ssrLoadModule('/src/rendering/environment/WorldVisualStreamingManager.ts'), vite.ssrLoadModule('/src/rendering/environment/LayoutVisualProvider.ts'),
+    vite.ssrLoadModule('/src/systems/HudProjection.ts'), vite.ssrLoadModule('/src/rendering/EffectManager.ts'),
+    vite.ssrLoadModule('/src/rendering/environment/WorldAssetLibrary.ts'), vite.ssrLoadModule('/src/rendering/environment/WorldVisualStreamingManager.ts'),
+    vite.ssrLoadModule('/src/rendering/environment/LayoutVisualProvider.ts'),
   ]);
   const now = new Date(2026, 8, 25, 12).getTime();
   let time = now;
   const clock = { now: () => time, date: () => new Date(time) };
   const fresh = () => persistence.createNewSave(new Date(now));
   const makeSession = (state = fresh(), write = () => {}) => new GameSession(state, new GameEvents(), write, clock, () => .99);
+
+  await check('Mass debug respawns coalesce persistence into one write', () => {
+    time = now;
+    let writes = 0;
+    const state = fresh(), session = makeSession(state, () => { writes++; });
+    const targets = session.runtime.spawns.slice(0, 3);
+    for (const spawn of targets) {
+      state.spawns[spawn.id].respawnAt = time + 1000;
+      state.spawns[spawn.id].defeatedAt = time;
+      session.runtime.setSpawnAlive(spawn.id, false);
+    }
+    assert.equal(session.resetSpawnCooldowns(), targets.length);
+    assert.equal(writes, 1);
+    for (const spawn of targets) { assert.equal(spawn.alive, true); assert.equal(state.spawns[spawn.id].respawnAt, null); }
+    assert.equal(session.resetSpawnCooldowns(), 0); assert.equal(writes, 1);
+    session.dispose();
+  });
 
   await check('Infusion immediately changes measured hero movement speed', () => {
     const state = fresh(), session = makeSession(state);
@@ -145,6 +163,27 @@ try {
     events.emit('equipmentDropped', {}); hud.update(20); assert.equal(projections, 3); assert.equal(elements.hand1Stat.writes, 2);
     assert.equal(equipmentDropCopiesRequired('hammer-common', 0), 100);
     hud.dispose(); events.emit('statGained', {}); hud.update(20); assert.equal(projections, 3);
+  });
+
+  await check('Progression HUD projection only exposes lightweight presentation values', () => {
+    const state = fresh(), projection = createProgressionHudProjection(state, false);
+    assert.equal(projection.quickSlots.hand1.id, 'hammer-common');
+    assert.equal(projection.quickSlots.orbit1, null);
+    assert.equal(projection.soulCatcherAvailable, false);
+    assert.equal(projection.highestUnlockedSoulLayer, 1);
+    assert.equal(projection.hasUnlockedMinionSlots, false);
+  });
+
+  await check('Combat effects reuse meshes, materials and shared geometries', () => {
+    const scene = new THREE.Scene(), effects = new EffectManager(scene, 2), position = new THREE.Vector3();
+    effects.impact(position, 'blunt');
+    const first = scene.children[0], material = first.material, geometry = first.geometry;
+    effects.update(1);
+    assert.equal(scene.children.length, 0);
+    effects.impact(position, 'blunt');
+    const second = scene.children[0];
+    assert.equal(second, first); assert.equal(second.material, material); assert.equal(second.geometry, geometry);
+    effects.update(1); effects.dispose();
   });
 
   const resolver = { resolve: () => ({ kind: 'model', url: '/test.glb' }) };
