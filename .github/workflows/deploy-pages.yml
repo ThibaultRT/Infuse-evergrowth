@@ -34,6 +34,10 @@ jobs:
       - name: Build and validate
         run: npm run check
 
+      - name: Build GitHub Pages profiling variant
+        if: github.event_name != 'pull_request'
+        run: npm run build:stats
+
       - name: Configure Pages
         if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v5

@@ -34,6 +34,8 @@ import { PostStack } from '../rendering/PostStack';
 import { SkyDome } from '../rendering/SkyDome';
 import { AtmosphereTransition } from '../rendering/AtmosphereTransition';
 import type { AreaAtmosphere } from '../rendering/Atmosphere';
+import { DEV_STATS_ENABLED } from '../devStats';
+import { DevPerformanceStats } from '../rendering/DevPerformanceStats';
 
 export class Game {
   private started = false;
@@ -84,6 +86,7 @@ export class Game {
     const soulCatcher = session.soulCatcher;
     events.on('soulCatcherLayerUnlocked', ({ layer }) => showToast(`Soul Catcher Layer ${layer} unlocked!`));
     let renderingQuality = loadRenderingQuality();
+    const devStats = DEV_STATS_ENABLED ? new DevPerformanceStats() : undefined;
     renderer.setPixelRatio(effectivePixelRatio(renderingQuality));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     ui.canvasHost.append(renderer.domElement);
@@ -146,13 +149,13 @@ export class Game {
     updateSunFollow();
     cameraController.snapToHero();
 
-    const entities = SPAWNS.map((spawn) => new SpawnPresentation(spawn, { runtime: gameplay, state: save, souls: soulCatcher, scene, host: ui.world, effects, worldUi, areaIsMounted: (areaId) => visualStreaming.areaIsMounted(areaId) }));
+    const entities = SPAWNS.map((spawn) => new SpawnPresentation(spawn, { runtime: gameplay, state: save, souls: soulCatcher, scene, host: ui.world, effects, worldUi, areaIsMounted: (areaId) => visualStreaming.areaIsMounted(areaId), devStats }));
 
     const gateEntities = WORLD_CONNECTIONS.map((gate) => new GatePresentation(gate, save.unlockedAreas));
 
     const worldAssetLibrary = new WorldAssetLibrary(new ProductionWorldAssetResolver());
     const worldMaterials = createWorldMaterials(worldAssetLibrary).then((materials) => { applyWorldMaterialQuality(materials, renderingQuality.renderScale); return materials; });
-    const worldBuilder = worldMaterials.then((materials) => new WorldBuilder(worldAssetLibrary, materials));
+    const worldBuilder = worldMaterials.then((materials) => new WorldBuilder(worldAssetLibrary, materials, devStats));
     const visualProviders: VisualChunkProvider[] = WORLD_LAYOUTS.map((layout) => {
       const gate = layout.kind === 'transition' ? gateEntities.find((candidate) => candidate.def.id === layout.connectionId) : undefined;
       return createLayoutVisualProvider(layout, worldBuilder, {
@@ -186,8 +189,8 @@ export class Game {
       postStack.setQuality(next.renderScale);
       void worldMaterials.then((materials) => applyWorldMaterialQuality(materials, renderingQuality.renderScale));
       resizeViewport();
-      ui.rendererStats.classList.toggle('visible', import.meta.env.DEV && next.showStats);
-      if (import.meta.env.DEV && next.showStats) {
+      ui.rendererStats.classList.toggle('visible', DEV_STATS_ENABLED && next.showStats);
+      if (DEV_STATS_ENABLED && next.showStats) {
         statsFrames = 0; statsStartedAt = performance.now(); ui.rendererStats.textContent = 'Measuring renderer…';
       }
     }
@@ -213,7 +216,7 @@ export class Game {
       }
       if (pending.length > VISUAL_STREAMING.enemyActivationBudgetPerFrame) pending.sort((left, right) => left.distanceToHero() - right.distanceToHero());
       const count = Math.min(pending.length, VISUAL_STREAMING.enemyActivationBudgetPerFrame);
-      for (let index = 0; index < count; index++) pending[index].setPresentationActive(true);
+      for (let index = 0; index < count; index++) pending[index].setPresentationActive(true, 'proximity');
     }
 
     function updateGates(dt: number): void {
@@ -273,6 +276,7 @@ export class Game {
       const elapsedSeconds = Math.max(0, (now - previous) / 1000);
       previous = now;
       if (document.hidden) return;
+      devStats?.beginEnemyFrame();
       const movement = input.movement;
       const minionsPaused = minionIdle.paused(now, movement);
       const skipped = stepper.advance(elapsedSeconds, (step) => session.update(step, movement, step, minionsPaused));
@@ -299,17 +303,24 @@ export class Game {
         updateSunFollow();
         postStack.render(dt);
       }
-      if (import.meta.env.DEV && renderingQuality.showStats) {
+      if (devStats && renderingQuality.showStats) {
         statsFrames += 1;
         const elapsed = now - statsStartedAt;
         if (elapsed >= 500) {
           const info = renderer.info.render;
           const visualResidency = visualStreaming.snapshot;
+          const assetCache = worldAssetLibrary.snapshot;
+          const enemyStats = devStats.enemySnapshot;
           const activeMixers = entities.filter((entity) => entity.presentationActive && entity.alive && entity.enemyView?.animationReady).length + (heroView.animationReady ? 1 : 0);
           const mountedAreas = [...visualResidency.mountedAreaIds].sort().join(', ') || 'none';
           const mountedTransitions = [...visualResidency.mountedTransitionIds].sort().join(', ') || 'none';
           const activeEnemies = entities.filter((entity) => entity.presentationActive).length;
-          ui.rendererStats.textContent = `${Math.round(statsFrames * 1000 / elapsed)} FPS\n${info.calls} calls · ${info.triangles.toLocaleString()} triangles\narea ${currentAreaId} · hero ${gameplay.hero.position.x.toFixed(1)}, ${gameplay.hero.position.z.toFixed(1)}\nvisuals ${mountedAreas}\ntransitions ${mountedTransitions}\nloading ${visualResidency.pendingIds.join(', ') || 'none'}\n${activeEnemies} enemy presentations · ${activeMixers} mixers\n${renderer.info.memory.geometries} geometries · ${renderer.info.memory.textures} textures\n${Math.round(worldAssetLibrary.snapshot.estimatedBytes / 1048576)} MiB estimated world assets (${Math.round(worldAssetLibrary.snapshot.unusedBytes / 1048576)} unused)\n${environmentOcclusion.diagnostic}\n${renderer.domElement.width}×${renderer.domElement.height} buffer`;
+          const pendingEnemyLoads = entities.reduce((total, entity) => total + entity.pendingLoadCount, 0);
+          const buildTimings = [...devStats.buildSnapshot].sort((left, right) => right.completedAt - left.completedAt).slice(0, 2).map((build) => {
+            const phase = (name: keyof typeof build.phases): string => build.phases[name]?.toFixed(1) ?? '–';
+            return `build ${build.chunkId} #${build.count} · ${build.totalMs.toFixed(1)} ms\n  pre ${phase('prefetch')} · terrain ${phase('terrain')} · props ${phase('props')}\n  scatter ${phase('scatters')} · dress ${phase('dressing')} ms`;
+          }).join('\n') || 'builds none';
+          ui.rendererStats.textContent = `${Math.round(statsFrames * 1000 / elapsed)} FPS\n${info.calls} calls · ${info.triangles.toLocaleString()} triangles\narea ${currentAreaId} · hero ${gameplay.hero.position.x.toFixed(1)}, ${gameplay.hero.position.z.toFixed(1)}\nvisuals ${mountedAreas}\ntransitions ${mountedTransitions}\nloading ${visualResidency.pendingIds.join(', ') || 'none'}\nviews ${activeEnemies} · mixers ${activeMixers} · loads ${pendingEnemyLoads}\nenemy/frame +${enemyStats.proximityActivations.toFixed(2)} prox +${enemyStats.onDemandActivations.toFixed(2)} demand -${enemyStats.deactivations.toFixed(2)}\nview/frame ${enemyStats.constructions.toFixed(2)} build · ${enemyStats.disposals.toFixed(2)} dispose\nview CPU/frame +${enemyStats.constructionMs.toFixed(2)} ms · -${enemyStats.disposalMs.toFixed(2)} ms\nmax/frame ${enemyStats.maximumActivations} activations · ${enemyStats.maximumDisposals} disposals\n${renderer.info.memory.geometries} geometries · ${renderer.info.memory.textures} textures\nworld ${Math.round(assetCache.estimatedBytes / 1048576)} MiB · ${Math.round(assetCache.unusedBytes / 1048576)} unused · ${assetCache.evictions} evictions\n${buildTimings}\n${environmentOcclusion.diagnostic}\n${renderer.domElement.width}×${renderer.domElement.height} buffer`;
           statsFrames = 0;
           statsStartedAt = now;
         }

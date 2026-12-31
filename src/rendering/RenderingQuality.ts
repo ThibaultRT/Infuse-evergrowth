@@ -1,3 +1,5 @@
+import { DEV_STATS_ENABLED } from '../devStats';
+
 export type RenderScale = 1 | 0.7;
 export type FrameRateLimit = 60 | 30;
 
@@ -16,7 +18,7 @@ function normalize(value: unknown): RenderingQualitySettings {
   return {
     renderScale: candidate.renderScale === 0.7 ? 0.7 : 1,
     frameRateLimit: candidate.frameRateLimit === 30 ? 30 : 60,
-    showStats: import.meta.env.DEV && candidate.showStats === true
+    showStats: DEV_STATS_ENABLED && candidate.showStats === true
   };
 }
 

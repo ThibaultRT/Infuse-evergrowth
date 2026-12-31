@@ -9,8 +9,9 @@ import type { SoulCatcherSystem } from '../../systems/SoulCatcherSystem';
 import type { EffectManager } from '../EffectManager';
 import type { WorldUiManager } from '../WorldUiManager';
 import { formatRewardAmount, lootIcon, weaponCombatIcon, WEAPON_DAMAGE_TEXT_OFFSET } from './CombatLabels';
+import type { DevPerformanceStats, EnemyActivationSource } from '../DevPerformanceStats';
 
-type SpawnPresentationContext = { runtime: GameplayRuntime; state: SaveData; souls: SoulCatcherSystem; scene: THREE.Scene; host: HTMLElement; effects: EffectManager; worldUi: WorldUiManager; areaIsMounted: (areaId: number) => boolean };
+type SpawnPresentationContext = { runtime: GameplayRuntime; state: SaveData; souls: SoulCatcherSystem; scene: THREE.Scene; host: HTMLElement; effects: EffectManager; worldUi: WorldUiManager; areaIsMounted: (areaId: number) => boolean; devStats?: DevPerformanceStats };
 
 export class SpawnPresentation {
   readonly config: TierConfig;
@@ -48,8 +49,9 @@ export class SpawnPresentation {
   get alive(): boolean { return this.state.alive; }
   get hp(): number { return this.state.hp; }
   get maxHp(): number { return this.state.maxHp; }
-  setPresentationActive(active: boolean): void {
+  setPresentationActive(active: boolean, source: EnemyActivationSource = 'on-demand'): void {
     if (active === this.presentationActive) return;
+    const startedAt = this.context.devStats ? performance.now() : 0;
     this.presentationActive = active;
     if (active) {
       this.enemyView = this.def.tier === 'crystal' ? null : new EnemyView(this.def.tier, this.config.color);
@@ -70,7 +72,13 @@ export class SpawnPresentation {
       this.crystalView = null;
     }
     this.syncAreaVisibility();
+    if (this.context.devStats) {
+      const elapsedMs = performance.now() - startedAt;
+      if (active) this.context.devStats.recordEnemyActivation(source, elapsedMs);
+      else this.context.devStats.recordEnemyDeactivation(elapsedMs);
+    }
   }
+  get pendingLoadCount(): number { return (this.enemyView?.pendingLoadCount ?? 0) + (this.crystalView?.pendingLoadCount ?? 0); }
   renderLoot(): void {
     if (!this.presentationActive) return;
     const reward = this.context.state.spawns[this.def.id].roll.reward;

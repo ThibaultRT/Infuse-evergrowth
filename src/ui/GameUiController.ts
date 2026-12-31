@@ -1,3 +1,4 @@
+import { DEV_STATS_ENABLED } from '../devStats';
 import { Lifetime } from './Lifetime';
 import { disposeNotifications } from './Notifications';
 import type { EquipmentSlotId } from '../types';
@@ -41,8 +42,8 @@ export function mountGameUi(session: GameSession, quality: { current: () => Rend
     if (frameRate) frameRate.checked = true;
     ui.rendererStatsToggle.checked = quality.current().showStats;
     if (ui.minionAntiIdleToggle) ui.minionAntiIdleToggle.checked = idle.enabled();
-    ui.rendererStatsOption.hidden = !import.meta.env.DEV;
-    ui.rendererStats.classList.toggle('visible', import.meta.env.DEV && quality.current().showStats);
+    ui.rendererStatsOption.hidden = !DEV_STATS_ENABLED;
+    ui.rendererStats.classList.toggle('visible', DEV_STATS_ENABLED && quality.current().showStats);
   }
   function setSettingsPanel(open: boolean): void {
     if (open) closeOtherPanels('settings');

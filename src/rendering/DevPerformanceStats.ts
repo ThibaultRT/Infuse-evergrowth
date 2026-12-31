@@ -1,0 +1,105 @@
+export type WorldBuildPhase = 'prefetch' | 'terrain' | 'props' | 'scatters' | 'dressing';
+export type WorldBuildTiming = {
+  chunkId: string;
+  kind: 'area' | 'transition';
+  count: number;
+  phases: Partial<Record<WorldBuildPhase, number>>;
+  totalMs: number;
+  completedAt: number;
+};
+
+export type EnemyActivationSource = 'proximity' | 'on-demand';
+
+type EnemyFrameCounters = {
+  activations: number;
+  proximityActivations: number;
+  onDemandActivations: number;
+  deactivations: number;
+  constructions: number;
+  disposals: number;
+  constructionMs: number;
+  disposalMs: number;
+};
+
+const emptyEnemyFrame = (): EnemyFrameCounters => ({
+  activations: 0,
+  proximityActivations: 0,
+  onDemandActivations: 0,
+  deactivations: 0,
+  constructions: 0,
+  disposals: 0,
+  constructionMs: 0,
+  disposalMs: 0,
+});
+
+const average = (frames: readonly EnemyFrameCounters[], key: keyof EnemyFrameCounters): number =>
+  frames.length ? frames.reduce((total, frame) => total + frame[key], 0) / frames.length : 0;
+
+export class DevPerformanceStats {
+  private readonly builds = new Map<string, WorldBuildTiming>();
+  private readonly buildCounts = new Map<string, number>();
+  private currentEnemyFrame = emptyEnemyFrame();
+  private readonly enemyFrames: EnemyFrameCounters[] = [];
+  private maximumActivations = 0;
+  private maximumDisposals = 0;
+
+  recordBuild(sample: Omit<WorldBuildTiming, 'count' | 'completedAt'>, completedAt: number): void {
+    const count = (this.buildCounts.get(sample.chunkId) ?? 0) + 1;
+    this.buildCounts.set(sample.chunkId, count);
+    this.builds.delete(sample.chunkId);
+    this.builds.set(sample.chunkId, { ...sample, count, completedAt, phases: { ...sample.phases } });
+    if (this.builds.size > 9) this.builds.delete(this.builds.keys().next().value!);
+  }
+
+  beginEnemyFrame(): void {
+    this.enemyFrames.push(this.currentEnemyFrame);
+    if (this.enemyFrames.length > 120) this.enemyFrames.shift();
+    this.currentEnemyFrame = emptyEnemyFrame();
+  }
+
+  recordEnemyActivation(source: EnemyActivationSource, constructionMs: number): void {
+    this.currentEnemyFrame.activations += 1;
+    this.currentEnemyFrame.constructions += 1;
+    this.currentEnemyFrame.constructionMs += constructionMs;
+    if (source === 'proximity') this.currentEnemyFrame.proximityActivations += 1;
+    else this.currentEnemyFrame.onDemandActivations += 1;
+    this.maximumActivations = Math.max(this.maximumActivations, this.currentEnemyFrame.activations);
+  }
+
+  recordEnemyDeactivation(disposalMs: number): void {
+    this.currentEnemyFrame.deactivations += 1;
+    this.currentEnemyFrame.disposals += 1;
+    this.currentEnemyFrame.disposalMs += disposalMs;
+    this.maximumDisposals = Math.max(this.maximumDisposals, this.currentEnemyFrame.deactivations);
+  }
+
+  get buildSnapshot(): readonly WorldBuildTiming[] {
+    return [...this.builds.values()].map((build) => ({ ...build, phases: { ...build.phases } }));
+  }
+
+  get enemySnapshot(): {
+    proximityActivations: number;
+    onDemandActivations: number;
+    deactivations: number;
+    constructions: number;
+    disposals: number;
+    constructionMs: number;
+    disposalMs: number;
+    maximumActivations: number;
+    maximumDisposals: number;
+  } {
+    const completedFrames = this.enemyFrames.slice(-120);
+    const frames = completedFrames.length ? completedFrames : [this.currentEnemyFrame];
+    return {
+      proximityActivations: average(frames, 'proximityActivations'),
+      onDemandActivations: average(frames, 'onDemandActivations'),
+      deactivations: average(frames, 'deactivations'),
+      constructions: average(frames, 'constructions'),
+      disposals: average(frames, 'disposals'),
+      constructionMs: average(frames, 'constructionMs'),
+      disposalMs: average(frames, 'disposalMs'),
+      maximumActivations: this.maximumActivations,
+      maximumDisposals: this.maximumDisposals,
+    };
+  }
+}

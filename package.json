@@ -1,11 +1,12 @@
 {
   "name": "infuse-evergrowth",
   "private": true,
-  "version": "0.92.2",
+  "version": "0.93.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:stats": "tsc --noEmit && vite build --mode stats",
     "preview": "vite preview",
     "validate:offline": "node scripts/validate-offline.mjs",
     "validate:release": "node scripts/world-authoring/validate-layout.mjs && node scripts/world-assets/promote.mjs --verify && node scripts/validate-release.mjs",

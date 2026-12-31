@@ -142,6 +142,16 @@ npm run build
 
 The Vite base path is configured for GitHub Pages at `/Infuse-evergrowth/`.
 
+### Performance statistics builds
+
+```bash
+npm run build        # Normal production build; dev statistics are excluded
+npm run build:stats  # Production build with dev statistics included
+npm run preview      # Serve the most recent dist/ build locally
+```
+
+The normal development server also includes statistics. In a stats build, open **Settings → Show renderer statistics** to display FPS, rendering resources, world-asset cache usage, chunk build phases, and enemy-view construction/disposal counters. Run `npm run build` again to replace `dist/` with a build that excludes the statistics code.
+
 ## GitHub Pages
 
-A workflow in `.github/workflows/deploy-pages.yml` builds and deploys `dist/` on pushes to `main`.
+A workflow in `.github/workflows/deploy-pages.yml` validates the normal production build and then deploys the stats-enabled profiling variant on pushes to `main`. This keeps the performance overlay available for iPhone testing without a local build; it remains hidden until enabled in Settings.
