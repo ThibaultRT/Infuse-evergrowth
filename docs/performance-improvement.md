@@ -1,5 +1,16 @@
 # Performance Improvement — Area Streaming & Frame Pacing
 
+## Revision Baseline
+
+This revision incorporates [PR #91 — Reduce combat and respawn presentation spikes](https://github.com/ThibaultRT/Infuse-evergrowth/pull/91),
+merged as `1f2f717` and released as version `0.92.2`. It supersedes the earlier
+version of this document, whose enemy-presentation proposal predated that PR.
+
+The findings below are code-derived hypotheses, not real-device profiling results.
+PR #91 explicitly left before/after frame-pacing measurements on the minimum iPhone
+target as follow-up work. Device traces remain the acceptance gate for the conditional
+proposals in this document.
+
 ## Problem Statement
 
 On mobile devices, the game exhibits very low FPS or short freezes at specific events:
@@ -7,15 +18,19 @@ On mobile devices, the game exhibits very low FPS or short freezes at specific e
 - **When approaching an area boundary** and the neighbor area's visuals are mounted/spawned.
 
 The area streaming system (`WorldVisualStreamingManager`) was designed to keep memory
-bounded by mounting only nearby chunks. The architecture is sound, but the **mount cost
-is paid synchronously in a single frame**, causing visible hitches. Additionally, several
-per-frame and per-toggle costs compound the problem.
+bounded by mounting only nearby chunks. The architecture is sound, but the **chunk
+construction cost is not yet amortized or cached**, so mounting can still concentrate
+substantial CPU work into a small number of frames.
+
+PR #91 already reduced combat, respawn, HUD, and DOM presentation spikes. It did not
+change world-chunk construction, chunk remounting, terrain generation, the world asset
+cache, or post-processing. Those remain the primary scope of this document.
 
 Reference comparison: Devour Idle RPG (Unity) keeps its entire 14-area map loaded at all
 times. Unity pays scene construction cost once behind a loading screen, then uses static
 batching + occlusion culling for near-zero runtime cost. Our Three.js streaming approach
-is correct for mobile memory constraints — the problem is *how* mounting is executed, not
-*that* it exists.
+is appropriate for mobile memory constraints — the problem is *how* mounting is executed,
+not *that* it exists.
 
 ---
 
@@ -38,6 +53,7 @@ is correct for mobile memory constraints — the problem is *how* mounting is ex
 - **116 GLB models** in `public/assets/world/shared/models/` totaling **~40 MB**
 - **8 terrain textures** in `public/assets/world/shared/textures/` totaling **~8 MB**
 - Largest single assets:
+
   | Asset | Size |
   |-------|------|
   | `woodland-bridge.glb` | 8.5 MB |
@@ -45,9 +61,10 @@ is correct for mobile memory constraints — the problem is *how* mounting is ex
   | `greenhaven-landscape.glb` | 2.8 MB |
   | `highwood-landscape.glb` | 2.7 MB |
   | `nature-tree-common-3.glb` | 2.6 MB |
+
 - Asset cache budget: **64 MB** (`balance.json` → `visualStreaming.assetCacheBudgetMiB`)
 
-### Streaming Thresholds (`src/data/balance.json`)
+### Streaming Thresholds (`src/data/balance.json:146-154`)
 
 ```json
 "visualStreaming": {
@@ -56,9 +73,13 @@ is correct for mobile memory constraints — the problem is *how* mounting is ex
   "destinationMountMeters": 20,
   "destinationUnmountMeters": 30,
   "enemyActivateMeters": 46,
-  "enemyDeactivateMeters": 54
+  "enemyDeactivateMeters": 54,
+  "enemyActivationBudgetPerFrame": 2
 }
 ```
+
+`enemyActivationBudgetPerFrame` was added by PR #91 and is part of the existing
+baseline, not a new proposal.
 
 ### Key Files
 
@@ -70,93 +91,131 @@ is correct for mobile memory constraints — the problem is *how* mounting is ex
 | `src/rendering/environment/WorldAssetLibrary.ts` | GLB/texture cache with LRU eviction and ref-counted retain/release |
 | `src/rendering/environment/WorldGeometry.ts` | Procedural terrain/road/surface mesh generation |
 | `src/rendering/environment/WorldDressingInstances.ts` | Batches scatter props into `InstancedMesh` |
-| `src/rendering/presenters/SpawnPresentation.ts` | Per-enemy view lifecycle (create/destroy `EnemyView` on proximity toggle) |
+| `src/rendering/presenters/SpawnPresentation.ts` | Per-enemy view lifecycle; constructs views on activation and disposes them on deactivation |
 | `src/rendering/EnemyView.ts` | Enemy visual: `AnimatedHumanoidView` subclass with skeleton clone + `AnimationMixer` |
 | `src/rendering/AnimatedHumanoidView.ts` | Base class: loads model + shared `UAL1_Standard.glb` animations, manages mixers |
 | `src/rendering/PostStack.ts` | EffectComposer: RenderPass → UnrealBloomPass → Grade/Vignette → OutputPass |
-| `src/game/Game.ts` | Composition root; frame loop calls `visualStreaming.update()` and `syncEnemyPresentations()` every frame |
+| `src/game/Game.ts` | Composition root; update order, proximity activation budget, and per-frame presentation calls |
+| `src/rendering/EffectManager.ts` | Pooled combat/resurrection/gate effects, updated by PR #91 |
+| `src/rendering/WorldUiManager.ts` | World-space DOM projection with unchanged-write avoidance, updated by PR #91 |
+| `src/rendering/presenters/RespawnIndicators.ts` | Respawn UI throttled to 250 ms with cached writes, updated by PR #91 |
+| `src/systems/HudProjection.ts` | Lightweight HUD projection separate from full progression snapshots, added by PR #91 |
 | `src/data/balance.json` | All tuning constants |
+
+### Already Implemented by PR #91 — Do Not Reimplement
+
+- Proximity activation is limited to **2 spawns per frame**, nearest first
+  (`src/game/Game.ts:204-217`). Deactivation remains immediate.
+- Damage and defeat can activate a nearby presentation on demand through
+  `ensurePresentationActive()` (`SpawnPresentation.ts:110-130`), preserving immediate
+  combat feedback outside the proximity budget.
+- Inactive spawns skip loot/health DOM rendering and transform synchronization.
+- World UI and target visibility writes avoid unchanged DOM mutations.
+- Combat-effect meshes, materials, and shared geometries are pooled.
+- Respawn indicators update at 250 ms intervals and cache countdown/progress writes.
+- Closed progression panels no longer build full progression snapshots on every kill;
+  the HUD uses a lightweight projection.
+- Mass debug respawns coalesce persistence into one write, and no-op respawn resets
+  no longer save.
+
+These changes are regression constraints for every proposal below.
 
 ---
 
 ## Root Cause Analysis
 
-### RC-1: Mount-time CPU spike (primary culprit)
+### RC-1: Mount-time CPU concentration (primary unaddressed culprit)
 
-When a neighbor chunk mounts, `WorldBuilder.build()` (`WorldBuilder.ts:85-137`) executes
-a large burst of **synchronous main-thread work** within a single frame:
+When a neighbor chunk mounts, `WorldBuilder.build()` (`WorldBuilder.ts:88-144`) performs
+terrain generation, placement construction, and dressing batching before the streaming
+manager adds the completed root to the scene.
 
 ```
 build()
-├── await prefetch()                          ← network + GLB parse (async, OK)
-├── createWorldTerrain()                      ← SYNC: procedural grid generation
-│     meadow: 112×112 divisions ≈ 25K triangles
+├── await prefetch()                          ← network waits yield; decode/parse may still use main thread
+├── createWorldTerrain()                      ← procedural grid generation
+│     meadow: 112×112 base divisions ≈ 25K triangles before cutout samples
 │     axisSamples(): Set operations + sort per axis for cutout boundaries
-│     computeVertexNormals() over all vertices
-├── Promise.all(layout.props.map(createPlacement))     ← SYNC burst: all props at once
-│     each: cloneSkinned() + fitModelToFootprint() + material.needsUpdate = true
+│     computeVertexNormals() over generated vertices
+├── Promise.all(layout.props.map(createPlacement))     ← all props started together
+│     each: hierarchy clone + footprint fitting + material updates as applicable
 ├── Promise.all(scatters.flatMap(expandWorldScatter).map(createPlacement))
-│     A01 alone: ~571 cloneSkinned() calls fired simultaneously
-├── batchWorldDressing(landmarks)             ← SYNC: traverse + merge into InstancedMesh
-└── batchWorldDressing(scatter)               ← SYNC: same
+│     A01 alone: ~571 placement constructions started together
+├── batchWorldDressing(landmarks)             ← traverse + merge into InstancedMesh
+└── batchWorldDressing(scatter)               ← same
 ```
 
-On a phone SoC, cloning ~500 skinned hierarchies + computing ~25K terrain vertices +
-merging geometries in one frame can take **200–500 ms** → the freeze the user sees.
+Resolved asset promises do not make the subsequent CPU work free: hierarchy cloning,
+geometry processing, material updates, and dressing batching still run on the main
+thread. Most world props are static hierarchies, not skinned characters. The reported
+freeze is consistent with this concentration of work, but its actual duration must be
+measured on the target device rather than assumed.
 
 ### RC-2: No build cache — remounting rebuilds from scratch
 
-`WorldChunkView.dispose()` (`WorldBuilder.ts:55-73`) destroys all geometries and
-materials. `WorldVisualStreamingManager.unmount()` (`WorldVisualStreamingManager.ts:117-127`)
-calls `dispose()`. When the hero walks back and forth across a boundary, the same chunk
-is **fully rebuilt** each time — terrain generation, skinning clones, dressing batches,
-everything. There is no "keep the built scene graph, just toggle visibility" path.
+`WorldChunkView.dispose()` (`WorldBuilder.ts:51-67`) destroys owned geometries and
+materials and releases assets. `WorldVisualStreamingManager.unmount()`
+(`WorldVisualStreamingManager.ts:114-123`) calls that disposal. When the hero walks back
+and forth across a boundary, the same chunk is **fully rebuilt** on each remount.
+There is no "keep the built scene graph, just detach/reattach it" path.
 
-### RC-3: Asset cache thrashing
+### RC-3: Asset cache eviction can amplify remount cost
 
-`WorldAssetLibrary.trim()` (`WorldAssetLibrary.ts:56-64`) evicts least-recently-used
-entries when over the 64 MB budget. With single GLBs up to 8.5 MB, walking back and
-forth across a gate can evict and re-download/re-parse the same assets repeatedly.
-GLB parsing (especially with meshopt decompression) is also main-thread work.
+`WorldAssetLibrary.trim()` (`WorldAssetLibrary.ts:48-57`) evicts least-recently-used
+entries when over the 64 MB budget. With single GLBs up to 8.5 MB, repeated boundary
+crossings can evict assets that are needed again soon. A later mount may then re-request
+the file from the network or service-worker cache and repeat decoding, parsing, and GPU
+resource creation. The frequency and cost of this behavior require device traces; the
+cache budget alone does not prove thrashing.
 
-### RC-4: Enemy presentation churn every frame
+### RC-4: Residual enemy-view reconstruction after PR #91
 
-`syncEnemyPresentations()` (`Game.ts:203-210`) runs **every frame** inside the render
-loop. For each of the 131 spawns it calls `entity.setPresentationActive()`. When the
-active state flips, `SpawnPresentation.setPresentationActive()`
-(`SpawnPresentation.ts:52-75`):
+PR #91 bounded the normal proximity activation path but did not make enemy views
+persistent:
 
-- **On activate:** constructs a new `EnemyView` → `AnimatedHumanoidView` constructor
-  creates a procedural fallback, then async loads a GLTF model + the shared
-  `UAL1_Standard.glb` animation set, clones the skeleton, creates an `AnimationMixer`,
-  builds limb-layer mixers (2 additional `AnimationMixer` instances per enemy).
-- **On deactivate:** calls `enemyView.dispose()` which stops all actions, uncaches
-  the mixer root, disposes cloned skeletons, and clears everything.
+- `syncEnemyPresentations()` still runs every rendered frame and scans all 131 spawn
+  presentations (`Game.ts:204-217`, called at `Game.ts:286`).
+- Proximity activation is nearest-first and capped at 2 per frame; deactivation is not
+  capped.
+- `presentDamage()` and `presentDefeat()` can activate a view on demand, outside that
+  cap, when the area is mounted and the spawn is within 46 m.
+- `SpawnPresentation.setPresentationActive(true)` still constructs an `EnemyView` or
+  `CrystalView` (`SpawnPresentation.ts:51-62`). Enemy activation can clone a model,
+  load animation assets, and create animation mixers.
+- `setPresentationActive(false)` still disposes those views and clears the root
+  (`SpawnPresentation.ts:63-71`). A later activation constructs them again.
 
-With activate=46m / deactivate=54m hysteresis, enemies near the threshold flicker in
-and out as the hero moves. Each toggle costs skeleton clones + 3 `AnimationMixer`
-constructions + animation clip parsing.
+`AssetLoader` caches model and animation requests, so this is not a claim that every
+activation re-downloads or re-parses shared assets. The residual costs are hierarchy
+cloning, mixer/view construction, disposal, DOM attachment, and any first-time loads.
 
-### RC-5: Post-processing overhead (Phase 1 addition)
+Therefore the original claim of an unbounded activation storm on every frame is no
+longer accurate. The remaining questions are whether bounded activations, uncapped
+deactivations, on-demand combat activation, and repeated reconstruction still produce
+measurable spikes.
 
-`PostStack` (`PostStack.ts`) runs `UnrealBloomPass` at full resolution with 4× MSAA
-HalfFloat render targets. Bloom alone does ~10 blur passes at full screen resolution.
-On mobile GPUs this is significant — combined with a mount spike, the frame budget is
-blown twice in the same frame.
+### RC-5: Post-processing overhead
+
+`PostStack` (`PostStack.ts:53-92`) runs `UnrealBloomPass` with 4× MSAA HalfFloat composer
+targets. Composer resizing sends full-sized targets to the bloom pass. Bloom is a
+per-frame GPU cost that can compound with a CPU mount spike, especially on mobile.
+Its actual device cost has not yet been measured.
 
 ### RC-6: Terrain over-tessellation
 
-Meadow terrain uses 112×112 divisions (`WorldGeometry.ts:56-57`). For a mostly-flat
-ground plane with a tiling texture, this is 3–5× more triangles than needed. The
-cutout-aware `axisSamples()` also does `Set` operations and sorting per build.
+Meadow terrain uses 112×112 base divisions (`WorldGeometry.ts:53-55`). For a mostly-flat
+ground plane with a tiling texture, this may be more geometry than needed. The
+cutout-aware `axisSamples()` also performs `Set` operations and sorting per build.
+Visual and profiling evidence must determine the safe reduction.
 
 ---
 
 ## Proposals
 
-Proposals are ordered by impact/effort ratio. P1–P3 address the primary freeze cause.
-P4–P7 are secondary optimizations. All proposals preserve the existing architecture:
-streaming stays, gameplay/collision remain renderer-independent, no save schema changes.
+P1 and P2 address the primary boundary-mount path. P3 is deliberately conditional after
+PR #91. P4–P7 are secondary optimizations. All proposals preserve the existing
+architecture: streaming stays, gameplay/collision remain renderer-independent, PR #91
+behavior is retained, and no save schema changes are introduced.
 
 ---
 
@@ -166,335 +225,269 @@ streaming stays, gameplay/collision remain renderer-independent, no save schema 
 
 #### Problem
 
-`WorldBuilder.build()` does all CPU work in one synchronous burst. The `await` points
-only yield for network I/O (prefetch), not for CPU work (terrain gen, skinning clones,
-dressing batching).
+`WorldBuilder.build()` starts all placements together and has no CPU-time budget. Its
+`await` points primarily wait for asset I/O; they do not guarantee that terrain
+generation, hierarchy cloning, and dressing batching are spread across frames.
 
 #### Specification
 
-Restructure `WorldBuilder.build()` to yield to the event loop between phases and batch
-placement creation, so no single frame exceeds ~8 ms of build work.
+Restructure `WorldBuilder.build()` to yield between phases and process placements in
+batches, targeting approximately **8 ms of build work per rendered frame** on the
+reference device. The 8 ms figure is a starting budget to validate, not a claimed
+current measurement.
 
-**File:** `src/rendering/environment/WorldBuilder.ts`
+**Files:**
+- `src/rendering/environment/WorldBuilder.ts`
+- `src/rendering/environment/LayoutVisualProvider.ts`
+- `src/rendering/environment/WorldVisualStreamingManager.ts`
+- `src/data/balance.json`
+- `src/config.ts`
 
-1. Add a `nextFrame()` helper that resolves on the next `requestAnimationFrame`.
-2. Add a `buildPlacementsBatched()` private method that processes placements in
-   configurable batch sizes (default 20), yielding between batches.
-3. Restructure `build()` to:
-   - `await this.prefetch(layout)` (unchanged — network-bound)
-   - `await nextFrame()` — yield before CPU-heavy terrain work
-   - Build terrain synchronously (single chunk of work, ~2-5 ms)
-   - `await nextFrame()` — yield before props
-   - Build props via `buildPlacementsBatched(layout.props, 20)`
-   - Build scatters via `buildPlacementsBatched(expandedScatters, 30)` (larger batch
-     since scatters are simpler instances)
-   - `await nextFrame()` — yield before dressing batching
-   - Run `batchWorldDressing()` (single pass, relatively fast)
-   - Handle transition gate logic (unchanged)
+1. Add a `nextFrame()` helper that resolves on the next `requestAnimationFrame`, with a
+   hidden-document fallback that cannot leave a build pending indefinitely.
+2. Add `buildPlacementsBatched()` to process placements in configurable batches and
+   yield between batches:
 
-```typescript
-function nextFrame(): Promise<void> {
-  return new Promise(resolve => requestAnimationFrame(() => resolve()));
-}
+   ```typescript
+   function nextFrame(): Promise<void> {
+     return new Promise(resolve => requestAnimationFrame(() => resolve()));
+   }
 
-// In WorldBuilder:
-private async buildPlacementsBatched(
-  layout: AnyWorldLayout,
-  placements: readonly WorldPropPlacement[],
-  mode: WorldBuildMode,
-  batchSize: number,
-): Promise<THREE.Object3D[]> {
-  const results: THREE.Object3D[] = [];
-  for (let i = 0; i < placements.length; i += batchSize) {
-    const batch = placements.slice(i, i + batchSize);
-    const built = await Promise.all(batch.map(p => this.createPlacement(layout, p, mode)));
-    results.push(...built);
-    if (i + batchSize < placements.length) await nextFrame();
-  }
-  return results;
-}
-```
+   private async buildPlacementsBatched(
+     layout: AnyWorldLayout,
+     placements: readonly WorldPropPlacement[],
+     mode: WorldBuildMode,
+     batchSize: number,
+     isCancelled: () => boolean,
+   ): Promise<THREE.Object3D[]> {
+     const results: THREE.Object3D[] = [];
+     for (let i = 0; i < placements.length; i += batchSize) {
+       if (isCancelled()) throw new DOMException('Chunk build cancelled', 'AbortError');
+       const batch = placements.slice(i, i + batchSize);
+       const built = await Promise.all(batch.map(p => this.createPlacement(layout, p, mode)));
+       results.push(...built);
+       if (i + batchSize < placements.length) await nextFrame();
+     }
+     return results;
+   }
+   ```
 
-4. Add a `buildBatchSize` option to `WorldBuilder` constructor (default: props=20,
-   scatters=30). These should be tunable via `balance.json` under a new
-   `visualStreaming.buildBatchSizes` key.
+3. Restructure `build()` to prefetch, yield, build terrain, yield, build props and
+   scatters in batches, yield, then run dressing batching and transition-gate setup.
+   Starting batches: 20 props and 30 scatters, tunable through
+   `visualStreaming.buildBatchSizes`.
+4. Measure terrain construction separately. If it exceeds the frame budget, split its
+   generation into rows/regions rather than assuming it is already cheap enough.
+5. Pass a cancellation/generation check from `WorldVisualStreamingManager` through
+   `LayoutVisualProvider` into `WorldBuilder`. Check it after every await and between
+   batches. A cancelled build must dispose everything it already created. Expected
+   cancellation must not set `mountFailed`, which is reserved for actual load/build
+   failures and would otherwise suppress a later retry.
+6. Keep mounting atomic: `WorldVisualStreamingManager.mount()` adds the root only after
+   the complete build succeeds. **Amortization spreads CPU work; it does not make the
+   chunk appear progressively.** Earlier prefetch/mount timing is handled by P5.
+7. Add dev-only timing around prefetch, terrain, props, scatters, dressing, and total
+   build so the actual per-phase cost is visible in traces.
 
 #### Acceptance Criteria
 
-- [ ] No single frame during chunk mount exceeds 16 ms of build-related CPU work
-      (measureable via dev renderer stats / Performance panel)
-- [ ] Chunk appears progressively over 5–15 frames instead of one freeze
-- [ ] `npm run build` stays clean
-- [ ] Visual result is identical (same props, same positions, same batching)
-- [ ] Gate/transition logic still works correctly
-- [ ] Delayed-load race conditions still handled (re-check `wanted` after each yield)
+- [ ] Device traces show no single frame exceeding the agreed build-work budget;
+      the initial target is ~8 ms, with 16 ms as an upper bound requiring review.
+- [ ] A chunk may take multiple frames to finish building, but is mounted once, only
+      when complete; no partially built props are visible.
+- [ ] Cancellation after the hero moves away disposes partial work and does not mount
+      a stale chunk.
+- [ ] Visual output is identical: same props, positions, materials, and dressing batches.
+- [ ] Gate/transition behavior and delayed-load race handling remain correct.
+- [ ] Hidden/backgrounded documents cannot leave builds permanently pending.
+- [ ] `npm run check` passes.
 
 #### Risks & Mitigations
 
-- **Risk:** Chunk is partially built when hero moves away mid-build.
-  **Mitigation:** The existing `mount()` in `WorldVisualStreamingManager` already
-  re-checks `chunk.wanted` after `provider.create()` resolves. The batched build
-  must also check a cancellation signal between batches. Add an `AbortSignal` or
-  generation check passed through from the streaming manager.
-- **Risk:** `requestAnimationFrame` doesn't fire when tab is hidden.
-  **Mitigation:** Use `setTimeout(0)` as fallback, or check `document.hidden` and
-  resolve immediately.
+- **Risk:** The hero moves away during a multi-frame build.
+  **Mitigation:** Generation/cancellation checks plus partial-build disposal; retain
+  the existing `wanted` re-check in `mount()` as the final guard.
+- **Risk:** `requestAnimationFrame` does not fire in a hidden tab.
+  **Mitigation:** Use a hidden-document fallback and test background/foreground recovery.
+- **Risk:** Fixed batch sizes are wrong for different devices and asset mixes.
+  **Mitigation:** Make them tunable and choose final values from device traces rather
+  than treating 20/30 as universal constants.
 
 ---
 
-### P2 — Cache built chunks; toggle visibility instead of dispose/rebuild
+### P2 — Cache built chunks; detach/reattach instead of dispose/rebuild
 
-**Impact:** High | **Effort:** Low | **Addresses:** RC-2
+**Impact:** High | **Effort:** Moderate | **Addresses:** RC-2
 
 #### Problem
 
 Walking back and forth across a boundary destroys and fully rebuilds the same chunk.
-The second crossing re-pays the entire build cost.
+Every remount repays terrain generation, placement construction, and dressing batching.
 
 #### Specification
 
-Add a "cold cache" tier to `WorldVisualStreamingManager`. When a chunk is unmounted,
-park its built `VisualChunkInstance` instead of disposing it. On remount, re-add the
-cached instance to the scene. Only fully dispose when the cold cache exceeds its
-capacity (LRU eviction).
+Add a bounded, LRU **cold cache** to `WorldVisualStreamingManager`. A cold chunk keeps
+its built scene graph and asset ownership while detached from the scene. Remounting a
+cold chunk reattaches it without calling `WorldBuilder.build()` again.
 
-**File:** `src/rendering/environment/WorldVisualStreamingManager.ts`
+**Files:**
+- `src/rendering/environment/WorldVisualStreamingManager.ts`
+- `src/rendering/environment/LayoutVisualProvider.ts`
+- `src/data/balance.json`
+- `src/config.ts`
 
-1. Add a `coldChunks` `Map<string, ColdChunkRecord>` where `ColdChunkRecord` holds
-   the parked `VisualChunkInstance` and a `lastUsed` serial for LRU ordering.
-2. Add a `coldCacheCapacity` constructor parameter (default: 2, tunable via
-   `balance.json` → `visualStreaming.coldCacheChunks`).
-3. Modify `unmount()` to park instead of dispose:
-   ```typescript
-   private unmount(chunk: ChunkRecord): void {
-     if (!chunk.instance) return;
-     const instance = chunk.instance;
-     this.onUnmounted?.(instance.root);
-     instance.root.removeFromParent();
-     // Park in cold cache instead of disposing
-     this.parkInColdCache(chunk.provider.id, instance);
-     chunk.instance = undefined;
-     this.trackMounted(chunk.provider, false);
-     // NOTE: do NOT call evictPrefetchIfIdle — the cold chunk still holds asset refs
-   }
-   ```
-4. Modify `mount()` to check cold cache first:
-   ```typescript
-   private async mount(chunk: ChunkRecord): Promise<void> {
-     const cold = this.coldChunks.get(chunk.provider.id);
-     if (cold) {
-       this.coldChunks.delete(chunk.provider.id);
-       chunk.instance = cold.instance;
-       this.scene.add(cold.instance.root);
-       this.onMounted?.(cold.instance.root);
-       this.trackMounted(chunk.provider, true);
-       return;
-     }
-     // ... existing create path ...
-   }
-   ```
-5. Implement `parkInColdCache()` with LRU eviction:
-   ```typescript
-   private parkInColdCache(id: string, instance: VisualChunkInstance): void {
-     // Evict LRU if at capacity
-     while (this.coldChunks.size >= this.coldCacheCapacity) {
-       const lruId = [...this.coldChunks.entries()]
-         .sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0]?.[0];
-       if (!lruId) break;
-       const evicted = this.coldChunks.get(lruId)!;
-       this.coldChunks.delete(lruId);
-       evicted.instance.dispose?.();
-     }
-     this.coldChunks.set(id, { instance, lastUsed: ++this.serial });
-   }
-   ```
-6. Update `dispose()` to also dispose all cold-cached chunks.
-7. Update `snapshot` to include `coldIds` for dev stats visibility.
-8. The `LayoutVisualProvider` `dispose` closure calls `view.dispose()` which calls
-   `releaseAssets()`. When parking, we must **not** release assets. This requires
-   a change to `LayoutVisualProvider`: the returned `VisualChunkInstance` needs a
-   `park()` method that removes from scene without disposing, and a separate
-   `dispose()` for final cleanup.
+1. Extend `VisualChunkInstance` with optional `park()` and `resume()` methods. Providers
+   without both methods retain the current dispose/recreate behavior.
+2. Add `coldChunks: Map<string, ColdChunkRecord>` and a `coldCacheChunks` limit, starting
+   at 2 pending memory measurements. Each record holds the instance and an LRU serial.
+3. On unmount of a parkable instance:
+   - call `onUnmounted` and detach/park the root;
+   - move the instance to the cold cache instead of disposing it;
+   - clear the active `chunk.instance` and update mounted tracking;
+   - keep the chunk's asset and prefetch ownership alive.
+4. On mount, consume a matching cold record first: call `resume()`, re-add the root,
+   call `onMounted`, and restore mounted tracking. Do not call the provider's `create()`.
+5. Update `evictPrefetchIfIdle()` so it cannot evict a provider package while that
+   provider has a cold-cached instance. Final cold eviction must dispose the instance,
+   remove the cold record, and only then release idle prefetch/package ownership.
+6. In `LayoutVisualProvider`, `park()` must preserve the `WorldChunkView`, its geometry,
+   and its `retain(layout)` ownership. `resume()` must not rebuild. Final `dispose()`
+   must release assets exactly once.
+7. Add explicit parked/resumed notifications, or equivalent state-aware hooks, for gate
+   presentation: detach the gate view while parked, reattach it once on resume, and make
+   final disposal detach only if still attached. The streaming manager's existing
+   `onUnmounted`/`onMounted` callbacks similarly unregister/register occlusion ownership.
+   Test attach/detach counts so a cold chunk is neither left registered nor attached
+   twice on resume.
+8. Evict the least-recently-used cold chunk when the capacity is exceeded. Final
+   `Game`/`WorldVisualStreamingManager.dispose()` must dispose every active and cold
+   instance. Expose cold IDs/count in the dev residency snapshot.
 
-**File:** `src/rendering/environment/LayoutVisualProvider.ts`
-
-Add a `park` capability to the returned instance:
-```typescript
-create: async () => {
-  const view = await (await builder).build(layout);
-  try { hooks.onCreated?.(view); }
-  catch (error) { view.dispose(); throw error; }
-  let disposed = false;
-  let parked = false;
-  return {
-    root: view.root,
-    park: () => {
-      if (disposed || parked) return;
-      parked = true;
-      view.root.removeFromParent();
-      // Assets stay retained; view geometry stays intact
-    },
-    resume: () => {
-      if (disposed || !parked) return;
-      parked = false;
-      // Caller re-adds root to scene
-    },
-    dispose: () => {
-      if (disposed) return;
-      disposed = true;
-      try { hooks.onDisposed?.(view); } finally { view.dispose(); }
-    },
-  };
-}
-```
-
-The `VisualChunkInstance` type needs `park?` and `resume?` optional methods.
+`StreamedGlbVisualProvider` can initially remain non-parkable and use the existing
+Dispose/recreate path. Adding park/resume there is separate future work because its
+loaded GLTF package has additional ownership rules.
 
 #### Acceptance Criteria
 
-- [ ] Walking back and forth across a boundary does not rebuild the chunk on the
-      second and subsequent crossings (verify via dev stats: build count stays flat)
-- [ ] Cold cache never exceeds `coldCacheChunks` entries
-- [ ] LRU eviction properly disposes the oldest cold chunk
-- [ ] Asset ref-counting remains correct (parked chunks still hold their retains)
-- [ ] `npm run build` stays clean
-- [ ] Dev renderer stats show cold chunk count
-- [ ] Memory usage stays bounded (cold chunks + mounted chunks ≤ acceptable threshold)
+- [ ] The second and subsequent crossings of a boundary do not rebuild a retained chunk.
+- [ ] Cold cache never exceeds `coldCacheChunks`; LRU eviction disposes the correct chunk.
+- [ ] Asset ref-counting and provider package ownership remain balanced after repeated
+      park/resume/evict cycles.
+- [ ] Gate and occlusion hooks are not duplicated or left registered while cold.
+- [ ] Delayed loads, cancellation, context loss/restore, and final disposal remain safe.
+- [ ] Dev stats expose cold residency and build counts.
+- [ ] Runtime memory remains within the measured mobile budget.
+- [ ] `npm run check` passes.
 
 #### Risks & Mitigations
 
-- **Risk:** Cold-cached chunks hold GPU memory (geometries, textures).
-  **Mitigation:** Default capacity of 2 is conservative. The largest chunks are
-  transitions (small). Area chunks are larger but 2 cold areas + 1-2 mounted is
-  still well within mobile budget. Tunable via `balance.json`.
-- **Risk:** `StreamedGlbVisualProvider` doesn't have park/resume — its instances
-  are tied to a loaded GLTF package.
-  **Mitigation:** Make `park`/`resume` optional on `VisualChunkInstance`. Providers
-  that don't implement them fall back to the existing dispose/recreate path.
-  `LayoutVisualProvider` implements them; `StreamedGlbVisualProvider` does not
-  (yet — future work).
+- **Risk:** Cold chunks retain CPU/GPU resources and increase memory.
+  **Mitigation:** Start with a small tunable capacity and measure actual chunk memory on
+  the target device; reduce capacity or disable parking for heavyweight chunks if needed.
+- **Risk:** Prefetch eviction releases resources still used by a cold instance.
+  **Mitigation:** Make cold residency an explicit guard in `evictPrefetchIfIdle()` and
+  test retain/release counts through complete lifecycle sequences.
+- **Risk:** Optional provider capabilities create two different lifecycle paths.
+  **Mitigation:** Keep the existing path as the fallback and cover both with regression
+  checks; do not partially implement park without resume.
 
 ---
 
-### P3 — Pre-warm enemy views; stop per-frame create/destroy
+### P3 — Measure residual enemy-view reconstruction; add only bounded reuse if justified
 
-**Impact:** High | **Effort:** Low | **Addresses:** RC-4
+**Impact:** Conditional | **Effort:** Low for measurement, Moderate for reuse |
+**Addresses:** RC-4
+
+#### Superseded Approach
+
+The earlier version of this document proposed creating every enemy view once, retaining
+all 131 views, and throttling the global synchronization to 5 Hz. **Do not implement
+that approach as written.** It would increase resident memory, could delay initial area
+presentation, and would duplicate PR #91's activation budgeting without evidence that
+the remaining scan is significant.
 
 #### Problem
 
-`SpawnPresentation.setPresentationActive()` creates a new `EnemyView` (with 3
-`AnimationMixer` instances, skeleton clones, async GLTF loads) every time an enemy
-crosses the activation threshold, and destroys it on deactivate. This happens every
-frame for enemies near the threshold.
+PR #91 capped normal proximity activation at 2 per frame, nearest first, and preserved
+on-demand combat activation. Views are still constructed on activation and disposed on
+deactivation. The cost of repeated reconstruction, uncapped deactivation, and on-demand
+activation is not yet measured.
 
 #### Specification
 
-Change `SpawnPresentation` to create the `EnemyView`/`CrystalView` **once** (lazily
-on first activation) and then toggle visibility via `root.visible` instead of
-adding/removing from the scene and disposing.
+##### Stage 1 — Instrument and measure before changing behavior
 
-Additionally, throttle `syncEnemyPresentations()` from every-frame to ~5 Hz.
+Add dev-only counters to the existing renderer statistics or a focused debug snapshot:
 
-**File:** `src/rendering/presenters/SpawnPresentation.ts`
+- proximity activations and on-demand activations per frame;
+- deactivations, view constructions, and view disposals per frame;
+- current resident views and pending asynchronous model loads;
+- maximum activations/disposals observed in one frame;
+- synchronous CPU time spent in view construction/disposal where practical, with
+  asynchronous asset waits tracked separately through pending-load counts.
 
-1. Restructure `setPresentationActive()` to create views once and toggle visibility:
-   ```typescript
-   private viewsCreated = false;
+Capture traces for initial area entry, boundary crossing in both directions, standing
+near the activation hysteresis threshold, and nearby combat. Compare against the PR #91
+baseline on the same device.
 
-   private ensureViewsCreated(): void {
-     if (this.viewsCreated) return;
-     this.viewsCreated = true;
-     this.enemyView = this.def.tier === 'crystal' ? null : new EnemyView(this.def.tier, this.config.color);
-     this.crystalView = this.def.tier === 'crystal' ? new CrystalView(this.config.color, this.def.areaId) : null;
-     this.root.add(this.enemyView?.root ?? this.crystalView!.root, makeTierRing(this.config.color));
-     this.context.scene.add(this.root);
-     this.context.host.append(this.targetUi);
-   }
+**No production behavior changes are authorized by Stage 1.** If traces do not show a
+material residual spike, stop here and record the result.
 
-   setPresentationActive(active: boolean): void {
-     if (active === this.presentationActive) return;
-     this.presentationActive = active;
-     if (active) {
-       this.ensureViewsCreated();
-       this.syncTransform();
-       this.renderHealth();
-     }
-     this.syncAreaVisibility();
-   }
-   ```
+##### Stage 2 — Conditional bounded inactive-view reuse
 
-2. Update `syncAreaVisibility()` to control `root.visible` (already does) and
-   `targetUi` visibility (already does). The key change: **never remove `root` from
-   the scene or dispose views** except in `dispose()`.
+Only if Stage 1 shows material reconstruction/disposal cost:
 
-3. Update `dispose()` to properly clean up the persistent views:
-   ```typescript
-   dispose(): void {
-     this.presentationActive = false;
-     this.enemyView?.dispose();
-     this.crystalView?.dispose();
-     this.root.removeFromParent();
-     this.root.clear();
-     this.targetUi.remove();
-     this.enemyView = null;
-     this.crystalView = null;
-   }
-   ```
+1. Preserve `enemyActivationBudgetPerFrame: 2`, nearest-first ordering, immediate
+   logical deactivation, and `ensurePresentationActive()` for damage/defeat. Do not
+   delay combat feedback behind a throttle or queue.
+2. Do not pre-warm all spawns. Add a small LRU cache for **inactive** views only, with
+   `visualStreaming.enemyViewCacheCapacity` starting at 4 for profiling. Active views
+   are not counted against this inactive-cache capacity.
+3. Reuse only compatible views, keyed by the visual properties that affect construction
+   (tier/model variant, accent, and crystal area/color as applicable). Cache only the
+   `EnemyView`/`CrystalView` subtree; keep each spawn's tier ring, target UI, and gameplay
+   state with its own `SpawnPresentation`.
+4. On deactivation, immediately hide/detach presentation as required today. A compatible
+   view may then be parked instead of disposed; otherwise dispose the LRU inactive entry.
+5. On reuse, reset all view-side transient state: locomotion/idle motion, hit/death
+   one-shots, and mixer actions. Reapply the new spawn's own alive/death presentation
+   state rather than carrying over the previous spawn's `deathPresentationRemaining`.
+   Use a generation token so a late asynchronous model/animation load from a previous
+   use cannot attach to a reused view.
+6. Enforce the capacity on every park and dispose all cached views on final teardown.
+   Record cache hits, misses, evictions, and resident memory in dev stats.
 
-4. Update `updateView()` to skip animation updates when not visible:
-   ```typescript
-   updateView(dt: number): void {
-     if (!this.root.visible) return;  // skip entirely when not presented
-     this.crystalView?.update(dt);
-     if (this.deathPresentationRemaining > 0) {
-       this.deathPresentationRemaining = Math.max(0, this.deathPresentationRemaining - dt);
-       if (this.deathPresentationRemaining === 0) this.syncAreaVisibility();
-     }
-     this.enemyView?.update(dt, this.state.moving, this.presentationActive && (this.alive || this.deathPresentationRemaining > 0));
-   }
-   ```
-
-**File:** `src/game/Game.ts`
-
-5. Throttle `syncEnemyPresentations()` to ~5 Hz by adding an accumulator:
-   ```typescript
-   let enemySyncAccumulator = 0;
-   const ENEMY_SYNC_INTERVAL = 0.2; // 5 Hz
-
-   // In frame():
-   enemySyncAccumulator += dt;
-   if (enemySyncAccumulator >= ENEMY_SYNC_INTERVAL) {
-     enemySyncAccumulator = 0;
-     syncEnemyPresentations();
-   }
-   ```
-
-6. Add `enemySyncIntervalHz` to `balance.json` → `visualStreaming` (default: 5).
+A global 5 Hz `syncEnemyPresentations()` throttle is **not** part of this proposal. It
+can be investigated separately only with evidence and explicit acceptance criteria for
+initial area pop-in and combat responsiveness.
 
 #### Acceptance Criteria
 
-- [ ] `EnemyView` instances are created at most once per `SpawnPresentation`
-      (verify via dev stats: mixer count only grows on first activation, never shrinks)
-- [ ] No skeleton clone or `AnimationMixer` construction during gameplay after warmup
-- [ ] Enemy visibility toggling is visually identical (same hysteresis distances)
-- [ ] `syncEnemyPresentations()` runs at ~5 Hz instead of 60 Hz
-- [ ] Dead enemy death animations still play correctly (deathPresentationRemaining)
-- [ ] `npm run build` stays clean
-- [ ] Dev stats show stable mixer count during boundary crossing
+- [ ] Stage 1 produces before/after device evidence; Stage 2 is omitted if no material
+      residual spike is demonstrated.
+- [ ] Proximity activation never exceeds 2 per frame; on-demand activations are counted
+      separately and combat feedback remains immediate.
+- [ ] Inactive cached views never exceed `enemyViewCacheCapacity`; final teardown leaves
+      no cached views or mixers alive.
+- [ ] Reused views never show the previous spawn's model, tier, hit/death state, or
+      late-arriving asynchronous assets.
+- [ ] Respawn, death presentation, area unmount, context restore, and Full/Reduced modes
+      retain their current behavior.
+- [ ] Memory and frame-pacing measurements show a benefit rather than only moving cost
+      from construction to retention.
+- [ ] `npm run check` passes.
 
 #### Risks & Mitigations
 
-- **Risk:** All 131 `EnemyView` instances eventually get created (one per spawn),
-  each holding skeleton + mixer memory even when not visible.
-  **Mitigation:** This is the intended tradeoff — memory per enemy view is small
-  (~100-500 KB for skeleton + mixer state). 131 × 300 KB ≈ 40 MB worst case, but
-  in practice only enemies in unlocked/visited areas get created. The `root.visible`
-  flag means invisible enemies cost zero draw calls and zero animation updates.
-  If memory becomes a concern, a future LRU pool can be added.
-- **Risk:** Enemies in non-mounted areas still have their `root` in the scene graph.
-  **Mitigation:** `syncAreaVisibility()` already sets `root.visible = false` when
-  the area is not mounted. Three.js skips invisible objects in the render list.
-  The scene graph traversal cost for ~131 invisible groups is negligible.
+- **Risk:** Retention increases memory without improving frame pacing.
+  **Mitigation:** Make Stage 2 conditional on traces, keep the cache small and bounded,
+  and revert it if measurements do not improve.
+- **Risk:** Asynchronous model loads or animation state leak between spawns.
+  **Mitigation:** Generation-check every async completion and specify a complete visual
+  reset before reuse; add delayed-load regression coverage.
+- **Risk:** Throttling or budgeting on-demand combat would regress PR #91 intent.
+  **Mitigation:** Keep `ensurePresentationActive()` immediate and treat it as a separate
+  measured path, not as proximity work to be queued.
 
 ---
 
@@ -504,59 +497,61 @@ Additionally, throttle `syncEnemyPresentations()` from every-frame to ~5 Hz.
 
 #### Problem
 
-Meadow terrain uses 112×112 divisions (~25K triangles) for a mostly-flat ground
-plane with a tiling texture.
+Meadow terrain uses 112×112 base divisions (~25K triangles before cutout-driven samples)
+for a mostly-flat ground plane with a tiling texture.
 
 #### Specification
 
-**File:** `src/rendering/environment/WorldGeometry.ts`
+**Files:** `src/rendering/environment/WorldGeometry.ts`, `src/data/balance.json`,
+`src/config.ts`
 
-Reduce meadow divisions from 112 to 48, and non-meadow from 28/20 to 20/16:
+Reduce meadow divisions from 112 to 48, and non-meadow X/Z divisions from 28/20 to
+20/16 as an initial profiling candidate:
 
 ```typescript
-// Before (lines 56-57):
+// Current: WorldGeometry.ts:53-55
 const xDivisions = Math.max(1, Math.round((meadow ? 112 : 28) * terrainSize.width / layout.visualSize.width));
 const zDivisions = Math.max(1, Math.round((meadow ? 112 : 20) * terrainSize.depth / layout.visualSize.depth));
 
-// After:
+// Candidate:
 const xDivisions = Math.max(1, Math.round((meadow ? 48 : 20) * terrainSize.width / layout.visualSize.width));
 const zDivisions = Math.max(1, Math.round((meadow ? 48 : 16) * terrainSize.depth / layout.visualSize.depth));
 ```
 
-Add these as tunable values in `balance.json` → `visualStreaming.terrainDivisions`:
+Add corresponding tunables. The implementation must read these values from config;
+the literals above illustrate only the current and candidate defaults:
+
 ```json
-"terrainDivisions": { "meadow": 48, "default": 20 }
+"terrainDivisions": { "meadow": 48, "defaultX": 20, "defaultZ": 16 }
 ```
 
 #### Acceptance Criteria
 
-- [ ] Meadow terrain triangle count reduced from ~25K to ~4.6K
-- [ ] Visual quality is acceptable (no visible faceting on slopes, cutout edges
-      still align correctly)
-- [ ] Terrain build time proportionally reduced
-- [ ] `npm run build` stays clean
-- [ ] Screenshot comparison before/after shows no unacceptable visual regression
+- [ ] Meadow base grid is reduced from ~25K to ~4.6K triangles, with cutout samples
+      reported separately.
+- [ ] Portrait screenshots show no unacceptable faceting, shoreline/rift regression,
+      or cutout-edge misalignment.
+- [ ] Device traces show a proportional reduction in terrain construction cost.
+- [ ] `npm run check` passes.
 
 #### Risks & Mitigations
 
-- **Risk:** Visible faceting on terrain slopes (Greenhaven has gentle height
-  variation via `greenhavenGroundHeight()`).
-  **Mitigation:** 48×48 over 84m = ~1.75m per quad. The height function is smooth
-  and low-amplitude. If faceting is visible, bump to 64. The cutout boundary
-  sampling in `axisSamples()` ensures cutout edges still get exact vertex placement
-  regardless of base division count.
+- **Risk:** Visible faceting on terrain slopes or cutout boundaries.
+  **Mitigation:** Start at 48 and increase to 64 if captures require it. Retain the
+  exact cutout-boundary sampling in `axisSamples()` regardless of base division count.
 
 ---
 
-### P5 — Increase prefetch/mount distances
+### P5 — Increase prefetch/mount distances together with P1
 
-**Impact:** Moderate | **Effort:** Trivial (config-only) | **Addresses:** RC-1 (mitigation)
+**Impact:** Moderate | **Effort:** Trivial (config-only) | **Addresses:** RC-1 mitigation
 
 #### Problem
 
-Current thresholds (prefetch=35m, mount=20m) give only ~4.6 seconds of warning at
-hero speed 7.6 m/s. Combined with P1's amortized building, more lead time means more
-frames available to spread the build cost.
+Current thresholds (prefetch=35 m, mount=20 m) provide limited time to amortize a new
+chunk at the base hero speed of 7.6 m/s. Increasing mount distance **without** P1 would merely move
+the same concentrated build earlier, so P5 should land with P1 rather than as an
+isolated config change.
 
 #### Specification
 
@@ -568,23 +563,25 @@ frames available to spread the build cost.
   "destinationMountMeters": 30,
   "destinationUnmountMeters": 40,
   "enemyActivateMeters": 46,
-  "enemyDeactivateMeters": 54
+  "enemyDeactivateMeters": 54,
+  "enemyActivationBudgetPerFrame": 2
 }
 ```
 
 #### Acceptance Criteria
 
-- [ ] Neighbor chunk begins building earlier (visible in dev stats `loading` field)
-- [ ] No pop-in visible when crossing boundaries
-- [ ] Memory impact is acceptable (one extra area chunk mounted for longer)
-- [ ] Hysteresis gap (mount=30, unmount=40) prevents flickering at the boundary
+- [ ] Dev stats show neighbor prefetch/build starting earlier.
+- [ ] P1's amortized build completes before the chunk is needed in normal movement;
+      no visible pop-in or boundary freeze is introduced.
+- [ ] Mount=30/unmount=40 hysteresis prevents residency flicker.
+- [ ] Memory with the extra residency time remains within the measured mobile budget.
+- [ ] PR #91's enemy activation budget is unchanged.
 
 #### Risks & Mitigations
 
-- **Risk:** More chunks mounted simultaneously → higher memory.
-  **Mitigation:** At most 2 areas + incident transitions are mounted at once with
-  these thresholds. Combined with P2's cold cache (capacity 2), total resident
-  chunks stay bounded at ~4-5.
+- **Risk:** More chunks remain resident for longer.
+  **Mitigation:** Measure the combined mounted + cold-cache memory after P2 and tune
+  distances/capacity together rather than assuming a fixed resident-chunk count.
 
 ---
 
@@ -594,23 +591,21 @@ frames available to spread the build cost.
 
 #### Problem
 
-`UnrealBloomPass` runs at full resolution with ~10 blur passes. On mobile GPUs this
-is a significant per-frame cost that compounds with mount spikes.
+`UnrealBloomPass` receives full-sized composer targets and performs its blur chain at
+that resolution. This is a per-frame GPU cost that can compound with mount spikes.
 
 #### Specification
 
-**File:** `src/rendering/PostStack.ts`
+**Files:** `src/rendering/PostStack.ts`, `src/data/balance.json`, `src/config.ts`
 
-Render the bloom pass at half resolution. The bloom is a subtle atmospheric effect
-(strength 0.3–0.5, threshold 0.85) — half resolution is visually indistinguishable
-for this use case.
+Render only the bloom chain at a tunable fraction of the composer resolution, starting
+at 0.5. The bloom is subtle (strength 0.4, threshold 0.85), so half resolution is a
+candidate to validate visually, not an assumption of zero visual impact.
 
 ```typescript
 setSize(width: number, height: number, pixelRatio: number): void {
   this.composer.setPixelRatio(pixelRatio);
   this.composer.setSize(width, height);
-  // Bloom at half resolution — visually identical for subtle atmospheric bloom,
-  // ~4× cheaper on fill-rate-bound mobile GPUs.
   const bloomScale = 0.5;
   this.bloomPass.setSize(
     Math.max(1, Math.floor(width * pixelRatio * bloomScale)),
@@ -619,91 +614,109 @@ setSize(width: number, height: number, pixelRatio: number): void {
 }
 ```
 
-Note: `UnrealBloomPass.setSize()` is called internally by `composer.setSize()`.
-We override it after the composer call to use our reduced resolution. We may need
-to prevent the composer from resetting it — check if `EffectComposer.setSize()`
-calls `pass.setSize()` on all passes (it does). The override after the composer
-call handles this correctly since we call `bloomPass.setSize()` last.
-
-Add `bloomResolutionScale` to `balance.json` → `visualStreaming` (default: 0.5).
+`EffectComposer.setSize()` calls `setSize()` on its passes, so the bloom override must
+remain **after** the composer call. Add `visualStreaming.bloomResolutionScale` (initial
+value 0.5) and read it in `setSize()`; the literal in the snippet illustrates the default
+and must not remain hard-coded.
 
 #### Acceptance Criteria
 
-- [ ] Bloom pass renders at half the screen resolution
-- [ ] Visual difference is imperceptible for the subtle bloom settings used
-- [ ] FPS improvement measurable on mobile device (or emulated CPU throttling)
-- [ ] `npm run build` stays clean
-- [ ] Reduced quality mode (bloom disabled) is unaffected
+- [ ] Resize/rotation restores the intended bloom resolution after every composer resize.
+- [ ] Portrait before/after captures show no unacceptable bloom or grade difference.
+- [ ] Device measurements isolate the GPU saving; half-resolution bloom means roughly
+      4× fewer bloom texels, **not** a 4× whole-frame improvement.
+- [ ] Reduced quality mode remains unaffected when bloom is disabled.
+- [ ] `npm run check` passes.
 
 #### Risks & Mitigations
 
-- **Risk:** `EffectComposer.setSize()` calls `setSize()` on all passes, overriding
-  our custom bloom size.
-  **Mitigation:** Call `bloomPass.setSize()` *after* `composer.setSize()` in our
-  `setSize()` method. This is the last call, so our values win.
+- **Risk:** A later composer resize overwrites the custom bloom size.
+  **Mitigation:** Apply the bloom size after every composer resize and test rotation,
+  viewport changes, and context restoration.
 
 ---
 
-### P7 — Raise asset cache budget
+### P7 — Raise asset cache budget only if traces show eviction thrashing
 
-**Impact:** Low-Moderate | **Effort:** Trivial (config-only) | **Addresses:** RC-3
+**Impact:** Low–Moderate | **Effort:** Trivial (config-only) | **Addresses:** RC-3
 
 #### Problem
 
-64 MB cache budget is tight when single GLBs are up to 8.5 MB. LRU eviction can
-thrash when walking back and forth across boundaries.
+The 64 MB cache may be tight when single GLBs are up to 8.5 MB, but eviction thrashing
+is a hypothesis until cache traces show repeated eviction and reactivation of the same
+assets.
 
 #### Specification
 
 **File:** `src/data/balance.json`
 
+First capture cache entries, estimated bytes, unused bytes, evictions, and subsequent
+reactivations during repeated boundary crossings. If the same needed assets are being
+evicted, test:
+
 ```json
 "assetCacheBudgetMiB": 96
 ```
 
+Treat 96 MB as a measurement candidate, not an automatic production increase.
+
 #### Acceptance Criteria
 
-- [ ] Fewer cache evictions during typical play sessions (visible in dev stats
-      `unused` bytes field)
-- [ ] Total memory usage stays within mobile budget (<500 MB total payload per
-      `AGENTS.md`)
-- [ ] Walking back and forth across a boundary does not re-download assets
+- [ ] Traces demonstrate reduced eviction/reload cycles at the larger budget.
+- [ ] Runtime CPU/GPU memory is measured on the target device and remains acceptable.
+- [ ] Download payload remains within the project's separate <500 MB requirement; the
+      runtime asset cache must not be conflated with download payload.
+- [ ] Repeated crossings do not re-request/re-parse assets solely because of avoidable
+      cache eviction. Service-worker hits must be distinguished from network downloads.
 
 #### Risks & Mitigations
 
-- **Risk:** Higher memory usage on constrained devices.
-  **Mitigation:** 96 MB is still well within the <500 MB payload budget. The cache
-  only grows as assets are actually requested — it doesn't pre-allocate. Devices
-  that never visit certain areas never load their assets.
+- **Risk:** A larger cache consumes memory without improving frame pacing.
+  **Mitigation:** Keep 64 MB if traces do not show thrashing; tune from measured working
+  set size rather than largest-file size alone.
 
 ---
 
 ## Implementation Order
 
-Phases are ordered so each builds on the previous and delivers independent value:
+Each code phase should be a separate PR with a `package.json` version bump per
+`AGENTS.md`. Device measurement is an entry criterion, not a final afterthought.
 
-### Phase 1: Quick wins (config + trivial code)
-- **P4** — Reduce terrain tessellation (`WorldGeometry.ts` + `balance.json`)
-- **P5** — Increase prefetch/mount distances (`balance.json`)
-- **P7** — Raise asset cache budget (`balance.json`)
+### Phase 1 — Establish the post-PR #91 baseline and safe quick wins
 
-### Phase 2: Eliminate per-frame churn
-- **P3** — Pre-warm enemy views + throttle sync (`SpawnPresentation.ts` + `Game.ts` + `balance.json`)
+- Capture dev traces for chunk builds, cache evictions, and residual enemy-view lifecycle.
+- **P4** — Reduce terrain tessellation after screenshot comparison.
+- **P7** — Change the asset cache budget only if eviction traces justify it.
 
-### Phase 3: Fix the mount spike
-- **P1** — Amortize chunk building across frames (`WorldBuilder.ts` + `LayoutVisualProvider.ts` + `balance.json`)
-- **P2** — Cold cache for built chunks (`WorldVisualStreamingManager.ts` + `LayoutVisualProvider.ts` + `balance.json`)
+### Phase 2 — Fix the primary mount spike
 
-### Phase 4: Rendering cost reduction
-- **P6** — Half-resolution bloom (`PostStack.ts` + `balance.json`)
+- **P1** — Amortize chunk building with cancellation and dev timing.
+- **P5** — Increase prefetch/mount distances in the same PR, validated against P1 traces.
 
-Each phase should be a separate PR with a `package.json` version bump per `AGENTS.md`.
+### Phase 3 — Avoid paying for the same build repeatedly
+
+- **P2** — Add bounded cold-chunk retention with explicit asset/hook ownership.
+
+### Phase 4 — Address measured residual costs
+
+- **P3 Stage 1** — Review enemy-view counters; implement Stage 2 bounded reuse only if
+  the traces show a material remaining spike.
+- **P6** — Reduce bloom resolution after visual and GPU measurement.
 
 ---
 
-## Balance Schema Additions
+## Balance Schema
 
-All new tunables go in `src/data/balance.json` under `visualStreaming`:
+### Existing PR #91 Field to Preserve
+
+```json
+"enemyActivationBudgetPerFrame": 2
+```
+
+### Proposed Resulting Shape
+
+This example combines the existing fields with the candidates above. It is not a request
+to change every value unconditionally; P3 and P7 remain evidence-gated.
 
 ```json
 "visualStreaming": {
@@ -713,53 +726,71 @@ All new tunables go in `src/data/balance.json` under `visualStreaming`:
   "destinationUnmountMeters": 40,
   "enemyActivateMeters": 46,
   "enemyDeactivateMeters": 54,
-  "enemySyncIntervalHz": 5,
+  "enemyActivationBudgetPerFrame": 2,
   "coldCacheChunks": 2,
   "buildBatchSizes": { "props": 20, "scatters": 30 },
-  "terrainDivisions": { "meadow": 48, "default": 20 },
+  "terrainDivisions": { "meadow": 48, "defaultX": 20, "defaultZ": 16 },
   "bloomResolutionScale": 0.5
 }
 ```
 
-The `VISUAL_STREAMING` const in `src/config.ts` must be extended to expose these
-new values.
+If P3 Stage 2 is justified, add separately:
+
+```json
+"enemyViewCacheCapacity": 4
+```
+
+The withdrawn `enemySyncIntervalHz` proposal is intentionally absent. Extend
+`VISUAL_STREAMING` in `src/config.ts` only for values consumed through that config
+object, and avoid introducing import cycles into renderer-neutral data/domain modules.
 
 ---
 
 ## Verification Plan
 
 ### Automated
-- [ ] `npm run build` (tsc --noEmit + Vite) stays clean after each phase
-- [ ] `npm run validate:release` passes
+
+- [ ] `npm run check` passes after each code phase: build, code-review regressions,
+      review-fix regressions, minion validation, and release validation.
+- [ ] Add focused regression coverage for chunk-build cancellation, cold-cache
+      retain/release and hook balance, and any approved enemy-view reuse generation
+      reset. Documentation-only revisions do not require a version bump.
 
 ### Manual (desktop + mobile viewport 390×844)
-- [ ] Walk back and forth across the A01→A02 boundary 5 times; no freezes after
-      the first crossing (P2 cold cache verification)
-- [ ] Walk slowly toward a boundary; chunk builds progressively without frame drops
-      (P1 amortization verification)
-- [ ] Stand near an enemy at the activation threshold; no flickering or frame drops
-      as it toggles (P3 verification)
-- [ ] Dev renderer stats (`showStats` toggled on): monitor FPS, draw calls,
-      triangles, mixer count, geometries, textures, and `loading` field during
-      boundary crossing
-- [ ] Test in both Full and Reduced quality modes
-- [ ] Test WebGL context loss and recovery
-- [ ] Test background/foreground transitions
 
-### Real device
-- [ ] Profile on a constrained mobile device (iPhone 12 or equivalent)
-- [ ] Record FPS during boundary crossing before and after each phase
-- [ ] Document results in `1-graphics.md` per project convention
+- [ ] Walk back and forth across the A01→A02 boundary 5 times; after a chunk is cold
+      cached, later crossings do not rebuild it (P2).
+- [ ] Walk slowly toward a boundary; device traces show amortized build work and the
+      completed chunk mounts without a partial-visual pop-in (P1/P5).
+- [ ] Enter an area with many nearby spawns; proximity activation remains capped at 2
+      per frame, nearest first, and combat activation remains immediate (PR #91/P3).
+- [ ] Stand near the enemy activation/deactivation hysteresis threshold; record view
+      constructions/disposals before deciding whether P3 Stage 2 is justified.
+- [ ] Monitor dev stats for FPS, calls, triangles, mixers, geometries, textures,
+      resident/cold chunks, pending loads, cache bytes, and build timings.
+- [ ] Test Full and Reduced quality, resize/rotation, WebGL context loss/restore, and
+      background/foreground recovery.
+
+### Real Device
+
+- [ ] Profile on the minimum target (iPhone 12 class or the project's current minimum).
+- [ ] Record frame pacing during initial area entry and repeated boundary crossings
+      before and after each phase, using the same route and quality settings.
+- [ ] Record runtime memory alongside FPS; do not use desktop emulation as proof.
+- [ ] Document results in `1-graphics.md` per project convention.
 
 ---
 
 ## Non-Goals
 
-- No engine migration (stay on Three.js)
-- No streaming architecture redesign (keep chunk-based residency)
-- No gameplay rule changes
-- No save schema changes
-- No collision system changes
-- No new asset pipeline (GLB authoring unchanged)
-- `StreamedGlbVisualProvider` park/resume support (future work, not needed for
-  current `LayoutVisualProvider`-based chunks)
+- No engine migration; stay on Three.js.
+- No streaming architecture redesign; keep chunk-based residency.
+- No gameplay rule, collision, progression, or save-schema changes.
+- No new asset pipeline or GLB authoring changes.
+- No reverting PR #91's effect pooling, DOM write avoidance, lightweight HUD
+  projections, respawn throttling, or persistence coalescing.
+- No unbounded pre-warming of all 131 enemy views and no global 5 Hz enemy-sync
+  throttle in the current plan.
+- No delaying on-demand combat presentation to satisfy a proximity budget.
+- `StreamedGlbVisualProvider` park/resume support remains future work; its existing
+  dispose/recreate path is the initial P2 fallback.
