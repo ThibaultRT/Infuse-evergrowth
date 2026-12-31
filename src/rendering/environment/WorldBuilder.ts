@@ -14,6 +14,7 @@ import { disposeClonedSkeletons } from '../RenderingResourceDisposal';
 import type { WorldAssetKey } from '../../data/world/WorldAssetKeys';
 import { batchWorldDressing } from './WorldDressingInstances';
 import { fitHighwoodBankMaterial } from './HighwoodTerrainView';
+import type { DevPerformanceStats, WorldBuildPhase, WorldBuildTiming } from '../DevPerformanceStats';
 
 export type WorldBuildMode = 'runtime' | 'inspection';
 
@@ -71,6 +72,7 @@ export class WorldBuilder {
   constructor(
     private readonly assets: WorldAssetLibrary,
     private readonly materials: WorldMaterialSet,
+    private readonly devStats?: DevPerformanceStats,
   ) {}
 
   private assetKeys(layout: AnyWorldLayout): WorldAssetKey[] {
@@ -87,45 +89,61 @@ export class WorldBuilder {
 
   async build(layout: AnyWorldLayout, mode: WorldBuildMode = 'runtime'): Promise<WorldChunkView> {
     const view = new WorldChunkView(layout, this.retain(layout));
+    const phases: WorldBuildTiming['phases'] = {};
+    const totalStartedAt = this.devStats ? performance.now() : 0;
+    const measure = async <T>(phase: WorldBuildPhase, action: () => T | Promise<T>): Promise<T> => {
+      if (!this.devStats) return action();
+      const startedAt = performance.now();
+      try { return await action(); }
+      finally { phases[phase] = performance.now() - startedAt; }
+    };
     try {
-      await this.prefetch(layout);
+      await measure('prefetch', () => this.prefetch(layout));
       const terrain = new THREE.Group();
       terrain.name = `${layout.id.replace(':', '_')}_TerrainAndRoads`;
-      if (layout.kind === 'area' && layout.areaId === 4) {
-        terrain.add(createArea4Ground(layout, this.materials.area4.ground));
-      } else {
-        // Rift transitions contain banks and a black closure, with no terrain mesh.
-        if (layout.terrain !== 'rift') {
-          const regions = layout.terrainRegions ?? [undefined];
-          for (const region of regions) {
-            const profile = region?.terrain ?? layout.terrain;
-            const material = region?.layer === 'underlay'
-              ? this.materials.terrainUnderlay[profile] ?? this.materials.terrain[profile]
-              : this.materials.terrain[profile];
-            terrain.add(createWorldTerrain(layout, material, region));
-          }
-        }
-        for (const road of layout.roads) terrain.add(createWorldRoad(layout, road, this.materials));
-      }
-      if (layout.riftBanks) terrain.add(createRiftBanks(layout.riftBanks, layout.origin[0], this.materials.area4));
-      for (const surface of layout.surfaces ?? []) terrain.add(createWorldSurface(surface, this.materials));
       view.root.add(terrain);
+      await measure('terrain', async () => {
+        if (layout.kind === 'area' && layout.areaId === 4) {
+          terrain.add(createArea4Ground(layout, this.materials.area4.ground));
+        } else {
+          // Rift transitions contain banks and a black closure, with no terrain mesh.
+          if (layout.terrain !== 'rift') {
+            const regions = layout.terrainRegions ?? [undefined];
+            for (const region of regions) {
+              const profile = region?.terrain ?? layout.terrain;
+              const material = region?.layer === 'underlay'
+                ? this.materials.terrainUnderlay[profile] ?? this.materials.terrain[profile]
+                : this.materials.terrain[profile];
+              terrain.add(createWorldTerrain(layout, material, region));
+            }
+          }
+          for (const road of layout.roads) terrain.add(createWorldRoad(layout, road, this.materials));
+        }
+        if (layout.riftBanks) terrain.add(createRiftBanks(layout.riftBanks, layout.origin[0], this.materials.area4));
+        for (const surface of layout.surfaces ?? []) terrain.add(createWorldSurface(surface, this.materials));
+      });
 
       const landmarks = new THREE.Group();
       landmarks.name = `${layout.id.replace(':', '_')}_Props`;
-      const authored = await Promise.all(layout.props.map(async (placement) => this.createPlacement(layout, placement, mode)));
-      if (authored.length) landmarks.add(...authored);
       view.root.add(landmarks);
+      await measure('props', async () => {
+        const authored = await Promise.all(layout.props.map(async (placement) => this.createPlacement(layout, placement, mode)));
+        if (authored.length) landmarks.add(...authored);
+      });
 
       const scatter = new THREE.Group();
       scatter.name = `${layout.id.replace(':', '_')}_Scatter`;
-      const scattered = await Promise.all(layout.scatters.flatMap(expandWorldScatter).map(async (placement) => this.createPlacement(layout, placement, mode)));
-      if (scattered.length) scatter.add(...scattered);
       view.root.add(scatter);
-      if (mode === 'runtime') {
-        batchWorldDressing(landmarks);
-        batchWorldDressing(scatter);
-      }
+      await measure('scatters', async () => {
+        const scattered = await Promise.all(layout.scatters.flatMap(expandWorldScatter).map(async (placement) => this.createPlacement(layout, placement, mode)));
+        if (scattered.length) scatter.add(...scattered);
+      });
+      await measure('dressing', () => {
+        if (mode === 'runtime') {
+          batchWorldDressing(landmarks);
+          batchWorldDressing(scatter);
+        }
+      });
 
       if (layout.kind === 'transition') {
         let hingedGate = false;
@@ -138,6 +156,10 @@ export class WorldBuilder {
           }
         }
         if (!hingedGate) this.addLockedGateVisual(view, layout);
+      }
+      if (this.devStats) {
+        const completedAt = performance.now();
+        this.devStats.recordBuild({ chunkId: layout.id, kind: layout.kind, phases, totalMs: completedAt - totalStartedAt }, completedAt);
       }
       return view;
     } catch (error) { view.dispose(); throw error; }

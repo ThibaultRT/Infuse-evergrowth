@@ -10,6 +10,21 @@ import { assetResources, disposeAssetResources, estimatedAssetBytes, type AssetR
 type LoadedModel = { readonly scene: THREE.Object3D; readonly definition: ReturnType<WorldAssetResolver['resolve']> };
 type Entry<T> = { request: Promise<T>; resources?: AssetResources; bytes: number; used: number };
 
+function prepareSharedMaterials(root: THREE.Object3D): void {
+  const materials = new Set<THREE.Material>();
+  const textures = new Set<THREE.Texture>();
+  root.traverse((child) => {
+    if (!(child instanceof THREE.Mesh)) return;
+    for (const material of Array.isArray(child.material) ? child.material : [child.material]) {
+      materials.add(material);
+      const mapped = material as THREE.Material & { map?: THREE.Texture | null; emissiveMap?: THREE.Texture | null };
+      for (const texture of [mapped.map, mapped.emissiveMap]) if (texture) textures.add(texture);
+    }
+  });
+  textures.forEach((texture) => { texture.colorSpace = THREE.SRGBColorSpace; });
+  materials.forEach((material) => { material.needsUpdate = true; });
+}
+
 export class WorldAssetLibrary {
   private readonly modelLoader = new GLTFLoader();
   private readonly textureLoader = new THREE.TextureLoader();
@@ -17,6 +32,7 @@ export class WorldAssetLibrary {
   private readonly textures = new Map<WorldAssetKey, Entry<THREE.Texture>>();
   private readonly users = new Map<WorldAssetKey, number>();
   private serial = 0;
+  private evictions = 0;
   private disposed = false;
 
   constructor(private readonly resolver: WorldAssetResolver, private readonly budgetBytes = WORLD_ASSET_CACHE_BYTES) {}
@@ -38,11 +54,11 @@ export class WorldAssetLibrary {
     };
   }
 
-  get snapshot(): { estimatedBytes: number; unusedBytes: number; budgetBytes: number; entries: number; users: number } {
+  get snapshot(): { estimatedBytes: number; unusedBytes: number; budgetBytes: number; entries: number; users: number; evictions: number } {
     const entries = [...this.models, ...this.textures];
     return { estimatedBytes: entries.reduce((total, [, entry]) => total + entry.bytes, 0),
       unusedBytes: entries.reduce((total, [key, entry]) => total + (this.users.has(key) ? 0 : entry.bytes), 0),
-      budgetBytes: this.budgetBytes, entries: entries.length, users: [...this.users.values()].reduce((total, count) => total + count, 0) };
+      budgetBytes: this.budgetBytes, entries: entries.length, users: [...this.users.values()].reduce((total, count) => total + count, 0), evictions: this.evictions };
   }
 
   trim(): void {
@@ -52,6 +68,7 @@ export class WorldAssetLibrary {
       if (this.users.has(key) || !entry.resources) continue;
       this.models.delete(key); this.textures.delete(key);
       disposeAssetResources(entry.resources);
+      this.evictions += 1;
       bytes -= entry.bytes;
     }
   }
@@ -80,11 +97,6 @@ export class WorldAssetLibrary {
         if (!(child instanceof THREE.Mesh)) return;
         child.castShadow = loaded.definition.castShadow ?? true;
         child.receiveShadow = true;
-        for (const material of Array.isArray(child.material) ? child.material : [child.material]) {
-          const mapped = material as THREE.Material & { map?: THREE.Texture | null; emissiveMap?: THREE.Texture | null };
-          for (const texture of [mapped.map, mapped.emissiveMap]) if (texture) texture.colorSpace = THREE.SRGBColorSpace;
-          material.needsUpdate = true;
-        }
       });
       if (!loaded.definition.fitFootprint) {
         content.name = name;
@@ -139,6 +151,7 @@ export class WorldAssetLibrary {
     entry.request = entry.request.then((model) => {
       const resources = assetResources(model.scene);
       if (this.disposed) { disposeAssetResources(resources); throw new Error('World asset library is disposed.'); }
+      prepareSharedMaterials(model.scene);
       entry.resources = resources; entry.bytes = estimatedAssetBytes(resources);
       queueMicrotask(() => this.trim());
       return model;

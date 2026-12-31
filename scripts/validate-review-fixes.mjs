@@ -15,12 +15,12 @@ try {
   await check('Importing an injected session and persistence does not access browser storage', () => {
     assert.equal(reads, 0); assert.equal('save' in persistence, false);
   });
-  const [{ GameEvents }, { heroSpeed }, { SimulationStepper }, { HudPresenter }, { createHudProjection, createProgressionHudProjection, equipmentDropCopiesRequired }, { EffectManager }, { WorldAssetLibrary }, { WorldVisualStreamingManager }, { createLayoutVisualProvider }] = await Promise.all([
+  const [{ GameEvents }, { heroSpeed }, { SimulationStepper }, { HudPresenter }, { createHudProjection, createProgressionHudProjection, equipmentDropCopiesRequired }, { EffectManager }, { WorldAssetLibrary }, { WorldVisualStreamingManager }, { createLayoutVisualProvider }, { DevPerformanceStats }] = await Promise.all([
     vite.ssrLoadModule('/src/game/GameEvents.ts'), vite.ssrLoadModule('/src/systems/HeroStatProjection.ts'),
     vite.ssrLoadModule('/src/game/SimulationStepper.ts'), vite.ssrLoadModule('/src/ui/HudPresenter.ts'),
     vite.ssrLoadModule('/src/systems/HudProjection.ts'), vite.ssrLoadModule('/src/rendering/EffectManager.ts'),
     vite.ssrLoadModule('/src/rendering/environment/WorldAssetLibrary.ts'), vite.ssrLoadModule('/src/rendering/environment/WorldVisualStreamingManager.ts'),
-    vite.ssrLoadModule('/src/rendering/environment/LayoutVisualProvider.ts'),
+    vite.ssrLoadModule('/src/rendering/environment/LayoutVisualProvider.ts'), vite.ssrLoadModule('/src/rendering/DevPerformanceStats.ts'),
   ]);
   const now = new Date(2026, 8, 25, 12).getTime();
   let time = now;
@@ -193,13 +193,18 @@ try {
     let disposed = 0; scene.geometry.addEventListener('dispose', () => disposed++);
     return { scene, get disposed() { return disposed; } };
   }
-  await check('Shared live assets survive eviction; the last release frees geometry, materials and textures', async () => {
+  await check('Shared materials are prepared once; live assets survive eviction and the last release frees resources', async () => {
     const library = new WorldAssetLibrary(resolver, 0), source = model();
     let requests = 0; library.modelLoader.loadAsync = async () => { requests++; return { scene: source.scene }; };
     const a = library.retain(['test']), b = library.retain(['test']);
     await library.preload(['test']);
     assert.ok(library.snapshot.estimatedBytes > 0);
+    const sourceMaterial = source.scene.material;
+    const preparedVersion = sourceMaterial.version;
+    assert.equal(sourceMaterial.map.colorSpace, THREE.SRGBColorSpace);
+    assert.ok(preparedVersion > 0);
     await library.instantiate('test', 'one'); await library.instantiate('test', 'two');
+    assert.equal(sourceMaterial.version, preparedVersion);
     assert.equal(requests, 1); a(); library.trim(); assert.equal(source.disposed, 0);
     b(); assert.equal(source.disposed, 1); assert.equal(library.snapshot.entries, 0);
     a(); b(); assert.equal(source.disposed, 1);
@@ -213,6 +218,7 @@ try {
     const releaseA = library.retain(['a']); await library.preload(['a']); releaseA();
     const releaseB = library.retain(['b']); await library.preload(['b']); releaseB();
     assert.equal(a.disposed, 1); assert.equal(b.disposed, 0); assert.ok(library.snapshot.estimatedBytes <= 400000);
+    assert.equal(library.snapshot.evictions, 1);
     library.dispose(); assert.equal(b.disposed, 1);
   });
 
@@ -223,6 +229,26 @@ try {
     release(); finish({ scene: source.scene }); await loading;
     assert.equal(source.disposed, 1); assert.equal(library.snapshot.entries, 0);
     library.dispose();
+  });
+
+  await check('Dev performance stats retain build counts and enemy frame maxima', () => {
+    const stats = new DevPerformanceStats();
+    stats.recordBuild({ chunkId: 'area:1', kind: 'area', phases: { terrain: 4 }, totalMs: 10 }, 100);
+    stats.recordBuild({ chunkId: 'area:1', kind: 'area', phases: { terrain: 3 }, totalMs: 8 }, 200);
+    assert.equal(stats.buildSnapshot[0].count, 2);
+    assert.equal(stats.buildSnapshot[0].phases.terrain, 3);
+    stats.recordEnemyActivation('proximity', 3);
+    stats.recordEnemyActivation('on-demand', 2);
+    stats.recordEnemyDeactivation(1);
+    stats.beginEnemyFrame();
+    const snapshot = stats.enemySnapshot;
+    assert.equal(snapshot.proximityActivations, 1);
+    assert.equal(snapshot.onDemandActivations, 1);
+    assert.equal(snapshot.deactivations, 1);
+    assert.equal(snapshot.constructionMs, 5);
+    assert.equal(snapshot.disposalMs, 1);
+    assert.equal(snapshot.maximumActivations, 2);
+    assert.equal(snapshot.maximumDisposals, 1);
   });
 
   await check('Provider and streaming teardown dispose late mounts and release prefetch leases', async () => {

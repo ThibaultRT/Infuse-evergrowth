@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { fitModelToHeight, gameModelAssets } from './AssetLoader';
 import { disposeOwnedObject } from './RenderingResourceDisposal';
+import { DEV_STATS_ENABLED } from '../devStats';
 
 const SHATTER_DURATION = .45;
 
@@ -14,6 +15,7 @@ export class CrystalView {
   private deathRemaining = 0;
   private proceduralDisposed = false;
   private disposed = false;
+  private pendingLoads = 0;
 
   constructor(color: number, areaId: number) {
     const crystalMaterial = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: .25, roughness: .35, metalness: .15 });
@@ -37,8 +39,17 @@ export class CrystalView {
     }
     this.shards.visible = false;
     this.root.add(this.intact, this.shards);
-    void this.loadModel(areaId);
+    const load = this.loadModel(areaId);
+    if (DEV_STATS_ENABLED) {
+      this.pendingLoads = 1;
+      void load.then(
+        () => { this.pendingLoads = 0; },
+        () => { this.pendingLoads = 0; },
+      );
+    } else void load;
   }
+
+  get pendingLoadCount(): number { return DEV_STATS_ENABLED ? this.pendingLoads : 0; }
 
   private disposeProceduralIntact(): void {
     if (this.proceduralDisposed) return;
