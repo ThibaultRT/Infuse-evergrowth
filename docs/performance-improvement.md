@@ -6,6 +6,35 @@ This revision incorporates [PR #91 — Reduce combat and respawn presentation sp
 merged as `1f2f717` and released as version `0.92.2`. It supersedes the earlier
 version of this document, whose enemy-presentation proposal predated that PR.
 
+This revision also incorporates a technical review of the previous plan. The main
+corrections:
+
+- **P4 is withdrawn.** Terrain base divisions stay at their current values. Going
+  from 112 to 48 divisions would widen Greenhaven's grid cells from ~0.75 m to
+  ~1.75 m while the lake-shore ramp is only ~0.7 m wide, producing a jagged
+  shoreline and clipping or floating roads and props, especially in narrow areas.
+  Terrain is now measurement-only (RC-6).
+- **P6 is reframed.** `UnrealBloomPass` already runs its blur chain at half
+  resolution internally; the previous 0.5-size override would have produced quarter
+  resolution, not the intended half. The primary GPU candidate is now composer MSAA
+  (4× → 2×), with any further bloom reduction treated as an explicit, visually
+  validated extra.
+- **P2 is simplified.** Cold chunks need neither a `park()`/`resume()` provider API
+  nor a prefetch-eviction guard: every built chunk already holds its own
+  `retain(layout)`, so cache trimming cannot evict assets under a cold chunk, and
+  evicting the prefetch cannot free them either. The cold cache now limits only
+  area chunks; transitions are always retained.
+- **RC-3/P7 accounting is corrected.** The asset cache budget counts decoded bytes
+  (geometry buffers plus decoded textures including mipmaps), not file sizes; the
+  ~40 MB GLB file inventory is not comparable with the 64 MB budget.
+- **New RC-7 and P0.** First-appearance shader compilation and GPU texture upload
+  are now an explicit root cause, addressed in P1 via `renderer.compileAsync()` and
+  `renderer.initTexture()`; and the per-placement shared-material `needsUpdate`
+  flag is hoisted to model load time as cheap win P0.
+- **P1 batching is time-budgeted** (`performance.now()`) instead of fixed 20/30
+  batches, and each built batch is appended to `view.root` as it completes so
+  cancellation reuses the existing disposal path.
+
 The findings below are code-derived hypotheses, not real-device profiling results.
 PR #91 explicitly left before/after frame-pacing measurements on the minimum iPhone
 target as follow-up work. Device traces remain the acceptance gate for the conditional
@@ -64,6 +93,13 @@ not *that* it exists.
 
 - Asset cache budget: **64 MB** (`balance.json` → `visualStreaming.assetCacheBudgetMiB`)
 
+**The budget is decoded-memory accounting, not file size.** The budget is enforced by
+`estimatedAssetBytes()` (`WorldAssetResources.ts`), which sums geometry buffers plus
+decoded texture bytes including mipmaps. File sizes are not comparable: one 2048² RGBA
+texture is ≈22 MB decoded with mipmaps, and a compressed GLB decodes to several times
+its download size. Every cache statement below must therefore use the cache snapshot's
+`estimatedBytes`, never download sizes.
+
 ### Streaming Thresholds (`src/data/balance.json:146-154`)
 
 ```json
@@ -89,6 +125,7 @@ baseline, not a new proposal.
 | `src/rendering/environment/LayoutVisualProvider.ts` | Adapts `WorldBuilder` to the `VisualChunkProvider` interface |
 | `src/rendering/environment/WorldBuilder.ts` | Builds a `WorldChunkView` from a `WorldLayout` (terrain + props + scatters + dressing batching) |
 | `src/rendering/environment/WorldAssetLibrary.ts` | GLB/texture cache with LRU eviction and ref-counted retain/release |
+| `src/rendering/environment/WorldAssetResources.ts` | Decoded-byte estimation (`estimatedAssetBytes`) and resource disposal |
 | `src/rendering/environment/WorldGeometry.ts` | Procedural terrain/road/surface mesh generation |
 | `src/rendering/environment/WorldDressingInstances.ts` | Batches scatter props into `InstancedMesh` |
 | `src/rendering/presenters/SpawnPresentation.ts` | Per-enemy view lifecycle; constructs views on activation and disposes them on deactivation |
@@ -151,6 +188,12 @@ thread. Most world props are static hierarchies, not skinned characters. The rep
 freeze is consistent with this concentration of work, but its actual duration must be
 measured on the target device rather than assumed.
 
+Each placement also re-prepares shared materials: `WorldAssetLibrary.instantiate()`
+clones with `SkeletonUtils.clone`, which shares material references with the cached
+source scene, and then sets `texture.colorSpace` and `material.needsUpdate = true` on
+every mesh of every placement. Work that only needs to happen once per loaded model is
+repeated per placement (see P0).
+
 ### RC-2: No build cache — remounting rebuilds from scratch
 
 `WorldChunkView.dispose()` (`WorldBuilder.ts:51-67`) destroys owned geometries and
@@ -162,11 +205,15 @@ There is no "keep the built scene graph, just detach/reattach it" path.
 ### RC-3: Asset cache eviction can amplify remount cost
 
 `WorldAssetLibrary.trim()` (`WorldAssetLibrary.ts:48-57`) evicts least-recently-used
-entries when over the 64 MB budget. With single GLBs up to 8.5 MB, repeated boundary
-crossings can evict assets that are needed again soon. A later mount may then re-request
-the file from the network or service-worker cache and repeat decoding, parsing, and GPU
-resource creation. The frequency and cost of this behavior require device traces; the
-cache budget alone does not prove thrashing.
+entries when over the 64 MB budget. **The budget counts decoded bytes, not file
+sizes**: `estimatedAssetBytes()` sums geometry buffers plus decoded texture bytes
+including mipmaps, so a single 2048² RGBA texture is ≈22 MB and the ~40 MB GLB file
+inventory says little about how many assets the budget actually holds. With retained
+entries that large, repeated boundary crossings can evict assets that are needed again
+soon. A later mount may then re-request the file from the network or service-worker
+cache and repeat decoding, parsing, and GPU resource creation. The frequency and cost
+of this behavior require device traces; the cache budget alone does not prove
+thrashing, and neither do file-size comparisons.
 
 ### RC-4: Residual enemy-view reconstruction after PR #91
 
@@ -194,47 +241,112 @@ longer accurate. The remaining questions are whether bounded activations, uncapp
 deactivations, on-demand combat activation, and repeated reconstruction still produce
 measurable spikes.
 
-### RC-5: Post-processing overhead
+### RC-5: Post-processing GPU overhead
 
-`PostStack` (`PostStack.ts:53-92`) runs `UnrealBloomPass` with 4× MSAA HalfFloat composer
-targets. Composer resizing sends full-sized targets to the bloom pass. Bloom is a
-per-frame GPU cost that can compound with a CPU mount spike, especially on mobile.
-Its actual device cost has not yet been measured.
+`PostStack` (`PostStack.ts:53-92`) renders into **HalfFloat composer targets with 4×
+MSAA**, then runs `UnrealBloomPass`. The bloom pass already performs its blur chain at
+half the composer resolution internally (`UnrealBloomPass.setSize` derives half-sized
+render targets), so bloom is cheaper than a full-resolution blur but is still a per-frame
+GPU cost that can compound with a CPU mount spike on mobile. The 4× MSAA on full-sized
+HalfFloat targets, which is paid for every texel of the main render, is the larger
+untested GPU lever. Neither cost has been measured on the target device.
 
-### RC-6: Terrain over-tessellation
+### RC-6: Terrain generation cost (measurement only)
 
 Meadow terrain uses 112×112 base divisions (`WorldGeometry.ts:53-55`). For a mostly-flat
 ground plane with a tiling texture, this may be more geometry than needed. The
 cutout-aware `axisSamples()` also performs `Set` operations and sorting per build.
-Visual and profiling evidence must determine the safe reduction.
+However, **this document no longer proposes reducing base divisions** (see withdrawn
+P4): the current grid spacing is what the terrain look and feel, shoreline ramps, and
+prop placement were authored against, especially in narrow areas. Terrain stays in
+scope only as a measured cost inside P1's per-phase timings.
+
+### RC-7: First-appearance shader compilation and GPU upload
+
+Amortizing CPU build work (P1) does not remove the chunk's first visible frame cost:
+shader programs compile lazily on first render of each material variant, and textures
+upload lazily on first use. Both land on exactly the frame in which the chunk appears,
+producing a residual hitch even after cloning and batching are spread out.
+`renderer.compileAsync()` and `renderer.initTexture()` exist to move these costs off the
+first visible frame, but the warm-up must use a render target configured like the
+composer's (HalfFloat, current MSAA samples) so the shader variants that actually run
+are the ones compiled ahead of time.
 
 ---
 
 ## Proposals
 
-P1 and P2 address the primary boundary-mount path. P3 is deliberately conditional after
-PR #91. P4–P7 are secondary optimizations. All proposals preserve the existing
+P0 is a cheap load-time fix. P1 and P2 address the primary boundary-mount path,
+including first-appearance GPU cost. P3 is deliberately conditional after PR #91. P4 is
+withdrawn. P5–P7 are secondary optimizations. All proposals preserve the existing
 architecture: streaming stays, gameplay/collision remain renderer-independent, PR #91
 behavior is retained, and no save schema changes are introduced.
 
 ---
 
-### P1 — Amortize chunk building across frames
+### P0 — Hoist shared-material preparation out of instantiate()
 
-**Impact:** High | **Effort:** Moderate | **Addresses:** RC-1
+**Impact:** Moderate | **Effort:** Trivial | **Addresses:** RC-1 (per-placement overhead)
+
+#### Problem
+
+`WorldAssetLibrary.instantiate()` (`WorldAssetLibrary.ts`) clones the cached model with
+`SkeletonUtils.clone`, which **shares material references** with the cached source
+scene. The per-clone traverse then sets `texture.colorSpace = THREE.SRGBColorSpace` and
+`material.needsUpdate = true` on every mesh of every placement. For ~571 scatter
+placements in A01 alone, the same shared materials are re-flagged hundreds of times per
+build, and each `needsUpdate` forces a shader-program revalidation on the material's
+next render.
+
+#### Specification
+
+**Files:** `src/rendering/environment/WorldAssetLibrary.ts`
+
+1. In `loadModel()`, after the GLTF resolves, traverse the **source scene once** to set
+   `texture.colorSpace = THREE.SRGBColorSpace` and `material.needsUpdate = true` for
+   every mesh material. This runs once per cached model.
+2. Remove the `colorSpace` and `needsUpdate` writes from `instantiate()`'s traverse.
+   Keep the per-clone `castShadow`/`receiveShadow` writes, which are object-level
+   properties and must remain per placement.
+3. Because clones share materials with the prepared source scene, every placement
+   inherits the prepared materials. No behavior change is intended beyond doing the
+   work once.
+
+#### Acceptance Criteria
+
+- [ ] Visual output is identical: color spaces, lighting, and shadows unchanged.
+- [ ] Dev stats show the same program count, with no new recompiles per placement.
+- [ ] `npm run check` passes.
+
+#### Risks & Mitigations
+
+- **Risk:** A material mutated after preparation (for example,
+  `fitHighwoodBankMaterial`, blockout/dressing paths) relied on `instantiate()`
+  flagging `needsUpdate`.
+  **Mitigation:** Audit every post-clone material mutation and set `needsUpdate` at the
+  mutation site instead.
+
+---
+
+### P1 — Amortize chunk building across frames and pre-compile before first appearance
+
+**Impact:** High | **Effort:** Moderate | **Addresses:** RC-1, RC-7
 
 #### Problem
 
 `WorldBuilder.build()` starts all placements together and has no CPU-time budget. Its
 `await` points primarily wait for asset I/O; they do not guarantee that terrain
 generation, hierarchy cloning, and dressing batching are spread across frames.
+Even once that CPU work is amortized, the chunk's first visible frame still pays shader
+compilation and GPU texture upload (RC-7), which the current design does not address at
+all.
 
 #### Specification
 
-Restructure `WorldBuilder.build()` to yield between phases and process placements in
-batches, targeting approximately **8 ms of build work per rendered frame** on the
-reference device. The 8 ms figure is a starting budget to validate, not a claimed
-current measurement.
+Restructure `WorldBuilder.build()` to yield between phases and process placements under
+a **wall-clock time budget**, targeting approximately **8 ms of build work per rendered
+frame** on the reference device. The 8 ms figure is a starting budget to validate,
+not a claimed current measurement.
 
 **Files:**
 - `src/rendering/environment/WorldBuilder.ts`
@@ -245,58 +357,98 @@ current measurement.
 
 1. Add a `nextFrame()` helper that resolves on the next `requestAnimationFrame`, with a
    hidden-document fallback that cannot leave a build pending indefinitely.
-2. Add `buildPlacementsBatched()` to process placements in configurable batches and
-   yield between batches:
+
+2. Replace fixed batch counts with a time-budgeted placement loop. Batch sizes are no
+   longer the tuning mechanism; the elapsed-time check is. A hard batch cap remains
+   only as a safety guard for pathological cases (for example, a single slow placement
+   that would overrun a frame's budget on its own):
 
    ```typescript
    function nextFrame(): Promise<void> {
      return new Promise(resolve => requestAnimationFrame(() => resolve()));
    }
 
-   private async buildPlacementsBatched(
+   private async buildPlacementsBudgeted(
      layout: AnyWorldLayout,
      placements: readonly WorldPropPlacement[],
      mode: WorldBuildMode,
-     batchSize: number,
+     frameBudgetMs: number,
+     batchCap: number,
      isCancelled: () => boolean,
-   ): Promise<THREE.Object3D[]> {
-     const results: THREE.Object3D[] = [];
-     for (let i = 0; i < placements.length; i += batchSize) {
+     sink: THREE.Group,
+   ): Promise<void> {
+     const pending = [...placements];
+     while (pending.length) {
        if (isCancelled()) throw new DOMException('Chunk build cancelled', 'AbortError');
-       const batch = placements.slice(i, i + batchSize);
-       const built = await Promise.all(batch.map(p => this.createPlacement(layout, p, mode)));
-       results.push(...built);
-       if (i + batchSize < placements.length) await nextFrame();
+       const frameStart = performance.now();
+       while (pending.length && performance.now() - frameStart < frameBudgetMs) {
+         const batch = pending.splice(0, batchCap);
+         const built = await Promise.all(batch.map(p => this.createPlacement(layout, p, mode)));
+         sink.add(...built);
+       }
+       if (pending.length) await nextFrame();
      }
-     return results;
    }
    ```
 
-3. Restructure `build()` to prefetch, yield, build terrain, yield, build props and
-   scatters in batches, yield, then run dressing batching and transition-gate setup.
-   Starting batches: 20 props and 30 scatters, tunable through
-   `visualStreaming.buildBatchSizes`.
-4. Measure terrain construction separately. If it exceeds the frame budget, split its
-   generation into rows/regions rather than assuming it is already cheap enough.
-5. Pass a cancellation/generation check from `WorldVisualStreamingManager` through
+   Tunables: `visualStreaming.buildFrameBudgetMs` (start 8) and
+   `visualStreaming.buildBatchCap` (start 40). Final values come from device traces.
+
+3. Restructure `build()` to prefetch, yield, build terrain, yield, then build props and
+   scatters through the budgeted loop, yield, then run dressing batching and
+   transition-gate setup.
+
+4. **Append each batch to `view.root` as it is built.** Each batch's placements are
+   added to their `landmarks`/`scatter` groups as they complete instead of being
+   collected and attached at the end. `WorldChunkView.dispose()` already traverses
+   `view.root`, so a cancelled build disposes everything it created through the existing
+   path. Nothing becomes visible early: `view.root` joins the scene only when the
+   streaming manager mounts the finished chunk (item 7).
+
+5. Terrain generation and dressing batching remain **single blocking steps**. Instrument
+   them first (Phase 0 timings); split terrain generation into rows/regions only if the
+   timings show it exceeds the frame budget.
+
+6. Pass a cancellation/generation check from `WorldVisualStreamingManager` through
    `LayoutVisualProvider` into `WorldBuilder`. Check it after every await and between
    batches. A cancelled build must dispose everything it already created. Expected
    cancellation must not set `mountFailed`, which is reserved for actual load/build
    failures and would otherwise suppress a later retry.
-6. Keep mounting atomic: `WorldVisualStreamingManager.mount()` adds the root only after
+
+7. Keep mounting atomic: `WorldVisualStreamingManager.mount()` adds the root only after
    the complete build succeeds. **Amortization spreads CPU work; it does not make the
    chunk appear progressively.** Earlier prefetch/mount timing is handled by P5.
-7. Add dev-only timing around prefetch, terrain, props, scatters, dressing, and total
-   build so the actual per-phase cost is visible in traces.
+
+8. **Pre-compile shaders and warm textures before first appearance.** After the build
+   completes and before the root is added to the scene:
+   - call `renderer.compileAsync(root, camera)` against a render target configured like
+     the composer's (HalfFloat, current MSAA samples) so the exact shader variants used
+     by the final pass chain compile during the build window;
+   - call `renderer.initTexture(texture)` for the chunk's world textures so GPU uploads
+     also happen during the build window rather than on the first visible frame.
+
+   Expose this as an optional `prepare()` step on the provider (or an injected warm-up
+   callback) invoked by `WorldVisualStreamingManager.mount()` after `create()` resolves
+   and before `scene.add(instance.root)`, so the renderer is only touched in the
+   rendering layer. This work is itself subject to the frame budget.
+
+9. Add dev-only timing around prefetch, terrain, props, scatters, dressing, and total
+   build, surfaced in the dev stats so they are readable on the target device rather
+   than only in desktop consoles.
 
 #### Acceptance Criteria
 
 - [ ] Device traces show no single frame exceeding the agreed build-work budget;
       the initial target is ~8 ms, with 16 ms as an upper bound requiring review.
+      Terrain and dressing remain known, measured exceptions until item 5 justifies
+      splitting them.
 - [ ] A chunk may take multiple frames to finish building, but is mounted once, only
       when complete; no partially built props are visible.
-- [ ] Cancellation after the hero moves away disposes partial work and does not mount
-      a stale chunk.
+- [ ] Traces show the first visible frame of a newly mounted chunk no longer carries a
+      shader-compile or texture-upload spike; compile and upload happen during the
+      amortized build window (RC-7).
+- [ ] Cancellation after the hero moves away disposes partial work (through
+      `view.root` disposal) and does not mount a stale chunk.
 - [ ] Visual output is identical: same props, positions, materials, and dressing batches.
 - [ ] Gate/transition behavior and delayed-load race handling remain correct.
 - [ ] Hidden/backgrounded documents cannot leave builds permanently pending.
@@ -305,19 +457,24 @@ current measurement.
 #### Risks & Mitigations
 
 - **Risk:** The hero moves away during a multi-frame build.
-  **Mitigation:** Generation/cancellation checks plus partial-build disposal; retain
-  the existing `wanted` re-check in `mount()` as the final guard.
+  **Mitigation:** Generation/cancellation checks plus root-level partial-build disposal;
+  retain the existing `wanted` re-check in `mount()` as the final guard.
 - **Risk:** `requestAnimationFrame` does not fire in a hidden tab.
   **Mitigation:** Use a hidden-document fallback and test background/foreground recovery.
-- **Risk:** Fixed batch sizes are wrong for different devices and asset mixes.
-  **Mitigation:** Make them tunable and choose final values from device traces rather
-  than treating 20/30 as universal constants.
+- **Risk:** The time budget is wrong for different devices and asset mixes.
+  **Mitigation:** Keep the budget and cap tunable and choose final values from device
+  traces.
+- **Risk:** Pre-compiling against the wrong render target compiles unused shader
+  variants while missing the real ones.
+  **Mitigation:** Derive the warm-up target from the composer's configuration
+  (HalfFloat type, current MSAA samples) and verify with a first-frame trace after
+  each change to `PostStack`.
 
 ---
 
 ### P2 — Cache built chunks; detach/reattach instead of dispose/rebuild
 
-**Impact:** High | **Effort:** Moderate | **Addresses:** RC-2
+**Impact:** High | **Effort:** Moderate (reduced: no provider API change) | **Addresses:** RC-2
 
 #### Problem
 
@@ -326,53 +483,60 @@ Every remount repays terrain generation, placement construction, and dressing ba
 
 #### Specification
 
-Add a bounded, LRU **cold cache** to `WorldVisualStreamingManager`. A cold chunk keeps
-its built scene graph and asset ownership while detached from the scene. Remounting a
-cold chunk reattaches it without calling `WorldBuilder.build()` again.
+Add a bounded **cold cache** to `WorldVisualStreamingManager`. A cold chunk keeps its
+built `VisualChunkInstance` (the existing `{ root, dispose }` shape) while detached from
+the scene. Remounting a cold chunk reattaches it without calling
+`WorldBuilder.build()` again. **No provider API change is required**: the cold path
+reuses the existing instance, the existing `onMounted`/`onUnmounted` hooks, and the
+existing `dispose()`.
 
 **Files:**
 - `src/rendering/environment/WorldVisualStreamingManager.ts`
-- `src/rendering/environment/LayoutVisualProvider.ts`
 - `src/data/balance.json`
 - `src/config.ts`
 
-1. Extend `VisualChunkInstance` with optional `park()` and `resume()` methods. Providers
-   without both methods retain the current dispose/recreate behavior.
-2. Add `coldChunks: Map<string, ColdChunkRecord>` and a `coldCacheChunks` limit, starting
-   at 2 pending memory measurements. Each record holds the instance and an LRU serial.
-3. On unmount of a parkable instance:
-   - call `onUnmounted` and detach/park the root;
-   - move the instance to the cold cache instead of disposing it;
-   - clear the active `chunk.instance` and update mounted tracking;
-   - keep the chunk's asset and prefetch ownership alive.
-4. On mount, consume a matching cold record first: call `resume()`, re-add the root,
-   call `onMounted`, and restore mounted tracking. Do not call the provider's `create()`.
-5. Update `evictPrefetchIfIdle()` so it cannot evict a provider package while that
-   provider has a cold-cached instance. Final cold eviction must dispose the instance,
-   remove the cold record, and only then release idle prefetch/package ownership.
-6. In `LayoutVisualProvider`, `park()` must preserve the `WorldChunkView`, its geometry,
-   and its `retain(layout)` ownership. `resume()` must not rebuild. Final `dispose()`
-   must release assets exactly once.
-7. Add explicit parked/resumed notifications, or equivalent state-aware hooks, for gate
-   presentation: detach the gate view while parked, reattach it once on resume, and make
-   final disposal detach only if still attached. The streaming manager's existing
-   `onUnmounted`/`onMounted` callbacks similarly unregister/register occlusion ownership.
-   Test attach/detach counts so a cold chunk is neither left registered nor attached
-   twice on resume.
-8. Evict the least-recently-used cold chunk when the capacity is exceeded. Final
+1. On unmount of an eligible chunk, park it cold instead of disposing it:
+   - call `onUnmounted(root)` exactly as today;
+   - `root.removeFromParent()` but do **not** call `dispose()`;
+   - store `{ instance, usedSerial }` in a `coldChunks` map;
+   - clear the active `chunk.instance` and update mounted tracking, exactly as the
+     current unmount does.
+2. On mount, consume a matching cold record first: `scene.add(root)`, call
+   `onMounted(root)`, and restore mounted tracking. Do not call the provider's
+   `create()`. Final `dispose()` of a cold record happens only on cold eviction or
+   teardown.
+3. **Eviction policy — areas are limited, transitions are always kept.**
+   - **Transitions are always retained** cold: they are small (84×12 m, no spawns), and
+     a cheap bridge must never push an expensive area out of the cache.
+   - **Only area chunks count against the capacity**, `visualStreaming.coldCacheAreaChunks`
+     (start 2 pending memory measurements), evicted least-recently-used among areas.
+4. **No prefetch-eviction guard is needed.** Every built chunk already holds its own
+   `retain(layout)` (the `WorldChunkView` release callback), and
+   `WorldAssetLibrary.trim()` never evicts keys with active users. A cold chunk's
+   assets therefore cannot be evicted by cache pressure, and evicting the chunk's
+   prefetch or streamed package cannot free assets the cold instance still uses.
+   `evictPrefetchIfIdle()` keeps its current shape. Final cold eviction simply calls
+   `instance.dispose()`, which releases the chunk's retain exactly once.
+5. Gate and occlusion hooks ride the existing symmetric `onUnmounted`/`onMounted`
+   calls: the gate view detaches while cold and reattaches on resume, and occlusion
+   registration unregisters/registers the same way it does today. Test attach/detach
+   counts so a cold chunk is neither left registered nor attached twice on remount.
+6. Expose cold IDs/count in the dev residency snapshot. Final
    `Game`/`WorldVisualStreamingManager.dispose()` must dispose every active and cold
-   instance. Expose cold IDs/count in the dev residency snapshot.
+   instance.
 
-`StreamedGlbVisualProvider` can initially remain non-parkable and use the existing
-Dispose/recreate path. Adding park/resume there is separate future work because its
-loaded GLTF package has additional ownership rules.
+`StreamedGlbVisualProvider` participates in the cold cache with no changes, since the
+cold path stores the same `VisualChunkInstance` it already returns. The previous
+revision's optional `park()`/`resume()` provider extension and the associated
+`evictPrefetchIfIdle()` cold-guard are dropped as unnecessary.
 
 #### Acceptance Criteria
 
 - [ ] The second and subsequent crossings of a boundary do not rebuild a retained chunk.
-- [ ] Cold cache never exceeds `coldCacheChunks`; LRU eviction disposes the correct chunk.
-- [ ] Asset ref-counting and provider package ownership remain balanced after repeated
-      park/resume/evict cycles.
+- [ ] Cold areas never exceed `coldCacheAreaChunks`; transitions are retained and are
+      never evicted by capacity pressure.
+- [ ] Asset ref-counting remains balanced: `retain`/`release` pairs and a single
+      `dispose()` per instance across repeated park/remount/evict cycles.
 - [ ] Gate and occlusion hooks are not duplicated or left registered while cold.
 - [ ] Delayed loads, cancellation, context loss/restore, and final disposal remain safe.
 - [ ] Dev stats expose cold residency and build counts.
@@ -382,14 +546,12 @@ loaded GLTF package has additional ownership rules.
 #### Risks & Mitigations
 
 - **Risk:** Cold chunks retain CPU/GPU resources and increase memory.
-  **Mitigation:** Start with a small tunable capacity and measure actual chunk memory on
-  the target device; reduce capacity or disable parking for heavyweight chunks if needed.
-- **Risk:** Prefetch eviction releases resources still used by a cold instance.
-  **Mitigation:** Make cold residency an explicit guard in `evictPrefetchIfIdle()` and
-  test retain/release counts through complete lifecycle sequences.
-- **Risk:** Optional provider capabilities create two different lifecycle paths.
-  **Mitigation:** Keep the existing path as the fallback and cover both with regression
-  checks; do not partially implement park without resume.
+  **Mitigation:** Measure per-kind cold cost on the target device; transitions are
+  cheap, so the tunable cost is the area capacity. Reduce capacity or disable parking
+  for heavyweight areas if needed.
+- **Risk:** The cold path and the dispose path diverge over time.
+  **Mitigation:** The cold path reuses the same hooks and the same `dispose()`; only the
+  eviction decision differs. Cover both with regression checks.
 
 ---
 
@@ -491,54 +653,27 @@ initial area pop-in and combat responsiveness.
 
 ---
 
-### P4 — Reduce terrain tessellation
+### P4 — Withdrawn: no terrain tessellation change
 
-**Impact:** Moderate | **Effort:** Trivial | **Addresses:** RC-6
+**Impact:** None (withdrawn) | **Effort:** — | **Addresses:** RC-6 (measurement only)
 
-#### Problem
+The previous revision proposed reducing meadow divisions from 112 to 48, and non-meadow
+X/Z divisions from 28/20 to 20/16. **This change is withdrawn and must not be
+implemented.**
 
-Meadow terrain uses 112×112 base divisions (~25K triangles before cutout-driven samples)
-for a mostly-flat ground plane with a tiling texture.
+- At 112 divisions, Greenhaven's 84 m visual mesh has ~0.75 m grid cells; at 48 it would
+  have ~1.75 m cells. The lake-shore ramp is only ~0.7 m wide, so the coarser grid
+  produces a jagged shoreline, and roads, walk surfaces, and props authored against the
+  current heights start to clip or float, especially in narrow areas.
+- The terrain's current look and feel is treated as an invariant; the visual risk is not
+  worth an unproven CPU saving.
 
-#### Specification
-
-**Files:** `src/rendering/environment/WorldGeometry.ts`, `src/data/balance.json`,
-`src/config.ts`
-
-Reduce meadow divisions from 112 to 48, and non-meadow X/Z divisions from 28/20 to
-20/16 as an initial profiling candidate:
-
-```typescript
-// Current: WorldGeometry.ts:53-55
-const xDivisions = Math.max(1, Math.round((meadow ? 112 : 28) * terrainSize.width / layout.visualSize.width));
-const zDivisions = Math.max(1, Math.round((meadow ? 112 : 20) * terrainSize.depth / layout.visualSize.depth));
-
-// Candidate:
-const xDivisions = Math.max(1, Math.round((meadow ? 48 : 20) * terrainSize.width / layout.visualSize.width));
-const zDivisions = Math.max(1, Math.round((meadow ? 48 : 16) * terrainSize.depth / layout.visualSize.depth));
-```
-
-Add corresponding tunables. The implementation must read these values from config;
-the literals above illustrate only the current and candidate defaults:
-
-```json
-"terrainDivisions": { "meadow": 48, "defaultX": 20, "defaultZ": 16 }
-```
-
-#### Acceptance Criteria
-
-- [ ] Meadow base grid is reduced from ~25K to ~4.6K triangles, with cutout samples
-      reported separately.
-- [ ] Portrait screenshots show no unacceptable faceting, shoreline/rift regression,
-      or cutout-edge misalignment.
-- [ ] Device traces show a proportional reduction in terrain construction cost.
-- [ ] `npm run check` passes.
-
-#### Risks & Mitigations
-
-- **Risk:** Visible faceting on terrain slopes or cutout boundaries.
-  **Mitigation:** Start at 48 and increase to 64 if captures require it. Retain the
-  exact cutout-boundary sampling in `axisSamples()` regardless of base division count.
+RC-6 remains **measurement-only**: Phase 0 records terrain generation and dressing
+durations alongside the other per-phase build timings. If and only if those timings show
+terrain generation is a material frame cost, revisit it with height-preserving approaches
+(for example, region-split generation inside P1's frame budget, or caching the generated
+geometry via P2) rather than reducing base divisions. Any revisit requires visual
+sign-off on narrow areas (Greenhaven lake shore, rift transitions) before implementation.
 
 ---
 
@@ -568,11 +703,14 @@ isolated config change.
 }
 ```
 
+The larger prefetch window also gives P1's build window — including the pre-compile and
+texture warm-up from RC-7 — time to finish before the chunk becomes visible.
+
 #### Acceptance Criteria
 
 - [ ] Dev stats show neighbor prefetch/build starting earlier.
-- [ ] P1's amortized build completes before the chunk is needed in normal movement;
-      no visible pop-in or boundary freeze is introduced.
+- [ ] P1's amortized build, pre-compile, and texture warm-up complete before the chunk
+      is needed in normal movement; no visible pop-in or boundary freeze is introduced.
 - [ ] Mount=30/unmount=40 hysteresis prevents residency flicker.
 - [ ] Memory with the extra residency time remains within the measured mobile budget.
 - [ ] PR #91's enemy activation budget is unchanged.
@@ -585,52 +723,57 @@ isolated config change.
 
 ---
 
-### P6 — Reduce bloom resolution on mobile
+### P6 — Reduce composer MSAA; treat any bloom reduction as an explicit extra
 
 **Impact:** Moderate | **Effort:** Low | **Addresses:** RC-5
 
 #### Problem
 
-`UnrealBloomPass` receives full-sized composer targets and performs its blur chain at
-that resolution. This is a per-frame GPU cost that can compound with mount spikes.
+`PostStack` renders into HalfFloat composer targets with `samples: 4` MSAA, then runs
+`UnrealBloomPass`. **The bloom pass already runs its blur chain at half the composer
+resolution internally** (`UnrealBloomPass.setSize` derives half-sized render targets), so
+the previous revision's 0.5-size override would have moved the chain to quarter
+resolution, not the intended half. Bloom remains a per-frame GPU cost, but the larger
+untested lever is the 4× MSAA on full-sized HalfFloat targets, which is paid for every
+texel of the main render.
 
 #### Specification
 
 **Files:** `src/rendering/PostStack.ts`, `src/data/balance.json`, `src/config.ts`
 
-Render only the bloom chain at a tunable fraction of the composer resolution, starting
-at 0.5. The bloom is subtle (strength 0.4, threshold 0.85), so half resolution is a
-candidate to validate visually, not an assumption of zero visual impact.
-
-```typescript
-setSize(width: number, height: number, pixelRatio: number): void {
-  this.composer.setPixelRatio(pixelRatio);
-  this.composer.setSize(width, height);
-  const bloomScale = 0.5;
-  this.bloomPass.setSize(
-    Math.max(1, Math.floor(width * pixelRatio * bloomScale)),
-    Math.max(1, Math.floor(height * pixelRatio * bloomScale)),
-  );
-}
-```
-
-`EffectComposer.setSize()` calls `setSize()` on its passes, so the bloom override must
-remain **after** the composer call. Add `visualStreaming.bloomResolutionScale` (initial
-value 0.5) and read it in `setSize()`; the literal in the snippet illustrates the default
-and must not remain hard-coded.
+1. Make the composer render target's MSAA sample count configurable:
+   `visualStreaming.composerMsaaSamples` (default 4, candidate 2). The target is created
+   in the `PostStack` constructor, so treat a sample-count change as a target rebuild
+   followed by `composer.setSize`, not a live mutation.
+2. Profile 2× against 4× on the target device with portrait captures: measure GPU frame
+   time and check edge quality on thin geometry (gate railings, tree silhouettes, prop
+   edges). Resize/rotation and context restore must rebuild with the same sample count.
+3. Optionally, and only if the MSAA reduction is insufficient, reduce the bloom chain
+   below its built-in half resolution via a `visualStreaming.bloomResolutionScale`
+   applied in `PostStack.setSize` after every composer resize (`EffectComposer.setSize`
+   calls `setSize` on its passes, so the override must stay after the composer call).
+   **Semantics:** 1.0 keeps the built-in half-resolution chain; 0.5 yields a
+   quarter-resolution chain. This is a further quality cut beyond the built-in halving,
+   so it requires explicit before/after visual comparison at strength 0.4/threshold
+   0.85 before landing.
 
 #### Acceptance Criteria
 
-- [ ] Resize/rotation restores the intended bloom resolution after every composer resize.
-- [ ] Portrait before/after captures show no unacceptable bloom or grade difference.
-- [ ] Device measurements isolate the GPU saving; half-resolution bloom means roughly
-      4× fewer bloom texels, **not** a 4× whole-frame improvement.
+- [ ] 2× MSAA shows acceptable edge quality on portrait captures and a measured GPU
+      saving; the sample count is tunable and survives resize/rotation and context
+      restore.
+- [ ] Any bloom resolution change is evaluated with the built-in half-resolution chain
+      in mind: the actual candidate is quarter resolution, and the visual comparison
+      must confirm it is acceptable.
 - [ ] Reduced quality mode remains unaffected when bloom is disabled.
 - [ ] `npm run check` passes.
 
 #### Risks & Mitigations
 
-- **Risk:** A later composer resize overwrites the custom bloom size.
+- **Risk:** 2× MSAA introduces visible aliasing on thin geometry.
+  **Mitigation:** Keep the sample count tunable and decide from captures; the fallback
+  is the current 4×.
+- **Risk:** A later composer resize overwrites a custom bloom size.
   **Mitigation:** Apply the bloom size after every composer resize and test rotation,
   viewport changes, and context restoration.
 
@@ -642,23 +785,27 @@ and must not remain hard-coded.
 
 #### Problem
 
-The 64 MB cache may be tight when single GLBs are up to 8.5 MB, but eviction thrashing
-is a hypothesis until cache traces show repeated eviction and reactivation of the same
-assets.
+The 64 MB budget counts **decoded memory**: `estimatedAssetBytes()` sums geometry
+buffers and decoded texture bytes including mipmaps. File sizes are not comparable —
+one 2048² RGBA texture is ≈22 MB decoded with mipmaps — so the budget holds
+significantly fewer assets than the ~48 MB file inventory suggests, and neither figure
+proves or disproves thrashing. Whether eviction is hurting remounts is a hypothesis
+until cache traces show repeated eviction and reactivation of the same assets.
 
 #### Specification
 
 **File:** `src/data/balance.json`
 
-First capture cache entries, estimated bytes, unused bytes, evictions, and subsequent
-reactivations during repeated boundary crossings. If the same needed assets are being
-evicted, test:
+First capture the existing cache snapshot — estimated bytes, unused bytes, evictions,
+and subsequent reactivations — during repeated boundary crossings. If the same needed
+assets are being evicted, test:
 
 ```json
 "assetCacheBudgetMiB": 96
 ```
 
-Treat 96 MB as a measurement candidate, not an automatic production increase.
+Treat 96 MB as a measurement candidate, not an automatic production increase. Judge the
+working set by the snapshot's estimated (decoded) bytes, never by file sizes.
 
 #### Acceptance Criteria
 
@@ -672,8 +819,8 @@ Treat 96 MB as a measurement candidate, not an automatic production increase.
 #### Risks & Mitigations
 
 - **Risk:** A larger cache consumes memory without improving frame pacing.
-  **Mitigation:** Keep 64 MB if traces do not show thrashing; tune from measured working
-  set size rather than largest-file size alone.
+  **Mitigation:** Keep 64 MB if traces do not show thrashing; tune from the measured
+  decoded working set, not file sizes.
 
 ---
 
@@ -682,26 +829,44 @@ Treat 96 MB as a measurement candidate, not an automatic production increase.
 Each code phase should be a separate PR with a `package.json` version bump per
 `AGENTS.md`. Device measurement is an entry criterion, not a final afterthought.
 
-### Phase 1 — Establish the post-PR #91 baseline and safe quick wins
+### Phase 0 — Device-readable timing baseline (no behavior change)
 
-- Capture dev traces for chunk builds, cache evictions, and residual enemy-view lifecycle.
-- **P4** — Reduce terrain tessellation after screenshot comparison.
-- **P7** — Change the asset cache budget only if eviction traces justify it.
+- Add dev-only per-phase build timings (prefetch, terrain, props, scatters, dressing,
+  total build) plus the cache snapshot (estimated/unused bytes, evictions) and
+  residency/cold counts to the dev stats, readable on the iPhone target rather than
+  only in desktop consoles.
+- Capture the post-PR #91 baseline: initial area entry, repeated boundary crossings,
+  and nearby combat.
+- These timings gate every later phase: they decide whether terrain or dressing need
+  splitting (P1 item 5) and provide the before/after evidence for each phase.
+
+### Phase 1 — Cheap win
+
+- **P0** — Hoist shared-material preparation to model load. Low risk, no visual change,
+  removes per-placement shader revalidation.
 
 ### Phase 2 — Fix the primary mount spike
 
-- **P1** — Amortize chunk building with cancellation and dev timing.
+- **P1** — Time-budgeted amortized build with cancellation, progressive root assembly,
+  and pre-compile/texture warm-up before first appearance.
 - **P5** — Increase prefetch/mount distances in the same PR, validated against P1 traces.
 
 ### Phase 3 — Avoid paying for the same build repeatedly
 
-- **P2** — Add bounded cold-chunk retention with explicit asset/hook ownership.
+- **P2** — Cold cache with the simplified detach/reattach path: area-only capacity,
+  transitions always retained, no provider API change.
 
 ### Phase 4 — Address measured residual costs
 
 - **P3 Stage 1** — Review enemy-view counters; implement Stage 2 bounded reuse only if
   the traces show a material remaining spike.
-- **P6** — Reduce bloom resolution after visual and GPU measurement.
+- **P6** — Composer MSAA 4×→2× first; a bloom resolution reduction is an explicit,
+  visually validated extra, decided only if MSAA alone is insufficient.
+- **P7** — Asset cache budget, only if snapshot traces show eviction thrashing.
+
+P4 stays withdrawn regardless of phase; terrain is revisited only through
+height-preserving approaches, and only if Phase 0 timings prove terrain generation is a
+material cost.
 
 ---
 
@@ -716,23 +881,35 @@ Each code phase should be a separate PR with a `package.json` version bump per
 ### Proposed Resulting Shape
 
 This example combines the existing fields with the candidates above. It is not a request
-to change every value unconditionally; P3 and P7 remain evidence-gated.
+to change every value unconditionally; P3, P6's bloom option, and P7 remain
+evidence-gated.
 
 ```json
 "visualStreaming": {
-  "assetCacheBudgetMiB": 96,
+  "assetCacheBudgetMiB": 64,
   "destinationPrefetchMeters": 50,
   "destinationMountMeters": 30,
   "destinationUnmountMeters": 40,
   "enemyActivateMeters": 46,
   "enemyDeactivateMeters": 54,
   "enemyActivationBudgetPerFrame": 2,
-  "coldCacheChunks": 2,
-  "buildBatchSizes": { "props": 20, "scatters": 30 },
-  "terrainDivisions": { "meadow": 48, "defaultX": 20, "defaultZ": 16 },
-  "bloomResolutionScale": 0.5
+  "coldCacheAreaChunks": 2,
+  "buildFrameBudgetMs": 8,
+  "buildBatchCap": 40,
+  "composerMsaaSamples": 4
 }
 ```
+
+Notes:
+
+- `assetCacheBudgetMiB` stays 64 unless P7 traces justify the 96 candidate.
+- `coldCacheAreaChunks` limits only area chunks; transitions are always retained and
+  are not counted against it.
+- `buildFrameBudgetMs` replaces the previous revision's fixed `buildBatchSizes`;
+  `buildBatchCap` is only a pathological-case safety cap.
+- `composerMsaaSamples` defaults to the current 4; 2 is the P6 candidate.
+- Add `bloomResolutionScale: 0.5` only if the P6 quarter-resolution candidate is
+  approved after visual validation.
 
 If P3 Stage 2 is justified, add separately:
 
@@ -740,9 +917,10 @@ If P3 Stage 2 is justified, add separately:
 "enemyViewCacheCapacity": 4
 ```
 
-The withdrawn `enemySyncIntervalHz` proposal is intentionally absent. Extend
-`VISUAL_STREAMING` in `src/config.ts` only for values consumed through that config
-object, and avoid introducing import cycles into renderer-neutral data/domain modules.
+The withdrawn `enemySyncIntervalHz` proposal and the withdrawn `terrainDivisions` change
+are intentionally absent. Extend `VISUAL_STREAMING` in `src/config.ts` only for values
+consumed through that config object, and avoid introducing import cycles into
+renderer-neutral data/domain modules.
 
 ---
 
@@ -753,8 +931,9 @@ object, and avoid introducing import cycles into renderer-neutral data/domain mo
 - [ ] `npm run check` passes after each code phase: build, code-review regressions,
       review-fix regressions, minion validation, and release validation.
 - [ ] Add focused regression coverage for chunk-build cancellation, cold-cache
-      retain/release and hook balance, and any approved enemy-view reuse generation
-      reset. Documentation-only revisions do not require a version bump.
+      retain/release and hook balance, the P0 material-preparation hoist, and any
+      approved enemy-view reuse generation reset. Documentation-only revisions do not
+      require a version bump.
 
 ### Manual (desktop + mobile viewport 390×844)
 
@@ -762,12 +941,16 @@ object, and avoid introducing import cycles into renderer-neutral data/domain mo
       cached, later crossings do not rebuild it (P2).
 - [ ] Walk slowly toward a boundary; device traces show amortized build work and the
       completed chunk mounts without a partial-visual pop-in (P1/P5).
+- [ ] After an amortized build, the chunk's first visible frame shows no shader-compile
+      or texture-upload spike in the frame graph (P1 pre-compile).
 - [ ] Enter an area with many nearby spawns; proximity activation remains capped at 2
       per frame, nearest first, and combat activation remains immediate (PR #91/P3).
 - [ ] Stand near the enemy activation/deactivation hysteresis threshold; record view
       constructions/disposals before deciding whether P3 Stage 2 is justified.
 - [ ] Monitor dev stats for FPS, calls, triangles, mixers, geometries, textures,
       resident/cold chunks, pending loads, cache bytes, and build timings.
+- [ ] Compare 2× vs 4× MSAA portrait captures before adopting the P6 candidate; any
+      bloom-scale change is compared with the built-in half-resolution chain in mind.
 - [ ] Test Full and Reduced quality, resize/rotation, WebGL context loss/restore, and
       background/foreground recovery.
 
@@ -787,10 +970,13 @@ object, and avoid introducing import cycles into renderer-neutral data/domain mo
 - No streaming architecture redesign; keep chunk-based residency.
 - No gameplay rule, collision, progression, or save-schema changes.
 - No new asset pipeline or GLB authoring changes.
+- No terrain division or tessellation reduction; the current terrain look and feel,
+  especially in narrow areas such as the Greenhaven lake shore, is an invariant
+  (P4 withdrawn).
+- No new provider lifecycle API: the cold cache reuses the existing
+  `VisualChunkInstance`, mount/unmount hooks, and `dispose()` path (P2).
 - No reverting PR #91's effect pooling, DOM write avoidance, lightweight HUD
   projections, respawn throttling, or persistence coalescing.
 - No unbounded pre-warming of all 131 enemy views and no global 5 Hz enemy-sync
   throttle in the current plan.
 - No delaying on-demand combat presentation to satisfy a proximity budget.
-- `StreamedGlbVisualProvider` park/resume support remains future work; its existing
-  dispose/recreate path is the initial P2 fallback.
