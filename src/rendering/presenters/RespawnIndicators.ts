@@ -15,7 +15,7 @@ type RespawnIndicator = {
 };
 
 const GROUP_CIRCUMFERENCE = 2 * Math.PI * 14;
-const UPDATE_INTERVAL_MS = 250;
+const STATE_UPDATE_INTERVAL_MS = 250;
 function formatCountdown(ms: number): string {
   const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
   const minutes = Math.floor(totalSeconds / 60);
@@ -25,7 +25,8 @@ function formatCountdown(ms: number): string {
 
 export class RespawnIndicators {
   private readonly indicators: RespawnIndicator[];
-  private lastUpdateAt = Number.NEGATIVE_INFINITY;
+  private readonly visibleIndicators: RespawnIndicator[] = [];
+  private lastStateUpdateAt = Number.NEGATIVE_INFINITY;
   private currentAreaId: number | null = null;
   constructor(entities: SpawnPresentation[], host: HTMLElement, private readonly state: SaveData, private readonly worldUi: WorldUiManager) {
     const groupMembers = new Map<string, SpawnPresentation[]>();
@@ -53,7 +54,7 @@ export class RespawnIndicators {
     });
 
   }
-  dispose(): void { this.indicators.forEach(({ element }) => element.remove()); }
+  dispose(): void { this.visibleIndicators.length = 0; this.indicators.forEach(({ element }) => element.remove()); }
   private setHidden(indicator: RespawnIndicator, hidden: boolean): void {
     if (indicator.hidden === hidden) return;
     indicator.hidden = hidden;
@@ -61,34 +62,40 @@ export class RespawnIndicators {
   }
   update(currentAreaId: number): void {
     const now = browserClock.now();
-    if (this.currentAreaId === currentAreaId && now - this.lastUpdateAt < UPDATE_INTERVAL_MS) return;
-    this.currentAreaId = currentAreaId;
-    this.lastUpdateAt = now;
-    for (const indicator of this.indicators) {
-      if (indicator.members[0].def.areaId !== currentAreaId || !indicator.members.some((member) => member.presentationActive) || !indicator.members.every((member) => !member.alive && member.deathPresentationRemaining === 0)) {
-        this.setHidden(indicator, true);
-        continue;
+    const refreshState = this.currentAreaId !== currentAreaId || now - this.lastStateUpdateAt >= STATE_UPDATE_INTERVAL_MS;
+    if (refreshState) {
+      this.currentAreaId = currentAreaId;
+      this.lastStateUpdateAt = now;
+      this.visibleIndicators.length = 0;
+      for (const indicator of this.indicators) {
+        if (indicator.members[0].def.areaId !== currentAreaId || !indicator.members.some((member) => member.presentationActive) || !indicator.members.every((member) => !member.alive && member.deathPresentationRemaining === 0)) {
+          this.setHidden(indicator, true);
+          continue;
+        }
+        const states = indicator.members.map((member) => this.state.spawns[member.def.id]);
+        const ends = states.map((state) => state.respawnAt).filter((value): value is number => value !== null);
+        const starts = states.map((state) => state.defeatedAt).filter((value): value is number => value !== null);
+        if (!ends.length || !starts.length) { this.setHidden(indicator, true); continue; }
+        const end = Math.min(...ends);
+        const start = Math.max(...starts);
+        if (end <= now || end <= start) { this.setHidden(indicator, true); continue; }
+        this.setHidden(indicator, false);
+        const progress = THREE.MathUtils.clamp((end - now) / (end - start), 0, 1);
+        const offset = GROUP_CIRCUMFERENCE * (1 - progress);
+        if (Math.abs(indicator.offset - offset) > .01) {
+          indicator.progress.style.strokeDashoffset = `${offset}`;
+          indicator.offset = offset;
+        }
+        const countdown = formatCountdown(end - now);
+        if (indicator.countdown !== countdown) {
+          indicator.timer.textContent = countdown;
+          indicator.countdown = countdown;
+        }
+        this.visibleIndicators.push(indicator);
       }
-      const states = indicator.members.map((member) => this.state.spawns[member.def.id]);
-      const ends = states.map((state) => state.respawnAt).filter((value): value is number => value !== null);
-      const starts = states.map((state) => state.defeatedAt).filter((value): value is number => value !== null);
-      if (!ends.length || !starts.length) { this.setHidden(indicator, true); continue; }
-      const end = Math.min(...ends);
-      const start = Math.max(...starts);
-      if (end <= now || end <= start) { this.setHidden(indicator, true); continue; }
-      this.setHidden(indicator, false);
-      const progress = THREE.MathUtils.clamp((end - now) / (end - start), 0, 1);
-      const offset = GROUP_CIRCUMFERENCE * (1 - progress);
-      if (Math.abs(indicator.offset - offset) > .01) {
-        indicator.progress.style.strokeDashoffset = `${offset}`;
-        indicator.offset = offset;
-      }
-      const countdown = formatCountdown(end - now);
-      if (indicator.countdown !== countdown) {
-        indicator.timer.textContent = countdown;
-        indicator.countdown = countdown;
-      }
-      this.worldUi.project(indicator.center, indicator.element, indicator.members[0].def.tier === 'crystal' ? .9 : 1.1);
+    }
+    for (const indicator of this.visibleIndicators) {
+      this.worldUi.projectAnchored(indicator.center, indicator.element, indicator.members[0].def.tier === 'crystal' ? .9 : 1.1);
     }
   }
 
