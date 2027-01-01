@@ -127,7 +127,9 @@ export const VISUAL_STREAMING = {
   unmountDistance: balance.visualStreaming.destinationUnmountMeters,
   enemyActivateDistance: balance.visualStreaming.enemyActivateMeters,
   enemyDeactivateDistance: balance.visualStreaming.enemyDeactivateMeters,
-  enemyActivationBudgetPerFrame: balance.visualStreaming.enemyActivationBudgetPerFrame
+  enemyActivationBudgetPerFrame: balance.visualStreaming.enemyActivationBudgetPerFrame,
+  buildFrameBudgetMs: balance.visualStreaming.buildFrameBudgetMs,
+  buildBatchCap: balance.visualStreaming.buildBatchCap
 } as const;
 
 export const AUTOSAVE_INTERVAL_MS = balance.persistence.autosaveSeconds * 1000;

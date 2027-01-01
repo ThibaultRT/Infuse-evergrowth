@@ -7,7 +7,7 @@ export type VisualChunkProvider = {
   id: string;
   kind: VisualChunkKind;
   prefetch: () => Promise<void>;
-  create: () => VisualChunkInstance | Promise<VisualChunkInstance>;
+  create: (signal?: AbortSignal) => VisualChunkInstance | Promise<VisualChunkInstance>;
   /** Optional provider-owned package eviction for unique streamed assets such as area GLBs. */
   evict?: () => void | Promise<void>;
 };
@@ -23,6 +23,7 @@ type ChunkRecord = {
   instance?: VisualChunkInstance;
   request?: Promise<void>;
   mountRequest?: Promise<void>;
+  mountController?: AbortController;
   prefetched: boolean;
   wanted: boolean;
   mountFailed: boolean;
@@ -76,9 +77,21 @@ export class WorldVisualStreamingManager {
       const shouldPrefetch = prefetch.has(id) || chunk.wanted;
       if (shouldPrefetch) void this.prefetch(chunk);
       if (chunk.wanted) {
-        if (!chunk.instance && !chunk.mountRequest && !chunk.mountFailed) chunk.mountRequest = this.mount(chunk);
+        if (!chunk.instance && !chunk.mountRequest && !chunk.mountFailed) {
+          const controller = new AbortController();
+          chunk.mountController = controller;
+          const request = this.mount(chunk, controller.signal);
+          chunk.mountRequest = request;
+          void request.then(() => {
+            if (chunk.mountRequest !== request) return;
+            chunk.mountRequest = undefined;
+            chunk.mountController = undefined;
+            if (this.disposed || !chunk.wanted) this.evictPrefetchIfIdle(chunk);
+          });
+        }
       } else {
         chunk.mountFailed = false;
+        chunk.mountController?.abort();
         this.unmount(chunk);
         if (!shouldPrefetch) this.evictPrefetchIfIdle(chunk);
       }
@@ -94,20 +107,18 @@ export class WorldVisualStreamingManager {
     return chunk.request;
   }
 
-  private async mount(chunk: ChunkRecord): Promise<void> {
+  private async mount(chunk: ChunkRecord, signal: AbortSignal): Promise<void> {
     try {
-      const instance = await chunk.provider.create();
-      if (this.disposed || !chunk.wanted || chunk.instance) { instance.dispose?.(); return; }
+      const instance = await chunk.provider.create(signal);
+      if (signal.aborted || this.disposed || !chunk.wanted || chunk.instance) { instance.dispose?.(); return; }
       chunk.instance = instance;
       this.scene.add(instance.root);
       this.onMounted?.(instance.root);
       this.trackMounted(chunk.provider, true);
     } catch (error) {
+      if (signal.aborted || this.disposed || !chunk.wanted) return;
       chunk.mountFailed = true;
       console.warn(`${chunk.provider.id} visual mount failed; gameplay remains authoritative.`, error);
-    } finally {
-      chunk.mountRequest = undefined;
-      if (this.disposed) this.evictPrefetchIfIdle(chunk);
     }
   }
 
@@ -151,6 +162,11 @@ export class WorldVisualStreamingManager {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (const chunk of this.chunks.values()) { chunk.wanted = false; this.unmount(chunk); this.evictPrefetchIfIdle(chunk); }
+    for (const chunk of this.chunks.values()) {
+      chunk.wanted = false;
+      chunk.mountController?.abort();
+      this.unmount(chunk);
+      this.evictPrefetchIfIdle(chunk);
+    }
   }
 }

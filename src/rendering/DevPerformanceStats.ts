@@ -5,6 +5,8 @@ export type WorldBuildTiming = {
   count: number;
   phases: Partial<Record<WorldBuildPhase, number>>;
   totalMs: number;
+  worstFrameMs: number;
+  worstFramePhase: WorldBuildPhase | null;
   completedAt: number;
 };
 
@@ -45,9 +47,13 @@ export class DevPerformanceStats {
 
   recordBuild(sample: Omit<WorldBuildTiming, 'count' | 'completedAt'>, completedAt: number): void {
     const count = (this.buildCounts.get(sample.chunkId) ?? 0) + 1;
+    const previous = this.builds.get(sample.chunkId);
+    const sampleIsWorst = !previous || sample.worstFrameMs >= previous.worstFrameMs;
+    const worstFrameMs = Math.max(previous?.worstFrameMs ?? 0, sample.worstFrameMs);
+    const worstFramePhase = previous && !sampleIsWorst ? previous.worstFramePhase : sample.worstFramePhase;
     this.buildCounts.set(sample.chunkId, count);
     this.builds.delete(sample.chunkId);
-    this.builds.set(sample.chunkId, { ...sample, count, completedAt, phases: { ...sample.phases } });
+    this.builds.set(sample.chunkId, { ...sample, count, completedAt, worstFrameMs, worstFramePhase, phases: { ...sample.phases } });
     if (this.builds.size > 9) this.builds.delete(this.builds.keys().next().value!);
   }
 

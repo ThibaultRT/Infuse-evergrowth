@@ -151,6 +151,8 @@
     "destinationUnmountMeters": 30,
     "enemyActivateMeters": 46,
     "enemyDeactivateMeters": 54,
-    "enemyActivationBudgetPerFrame": 2
+    "enemyActivationBudgetPerFrame": 2,
+    "buildFrameBudgetMs": 8,
+    "buildBatchCap": 40
   }
 }

@@ -15,8 +15,26 @@ import type { WorldAssetKey } from '../../data/world/WorldAssetKeys';
 import { batchWorldDressing } from './WorldDressingInstances';
 import { fitHighwoodBankMaterial } from './HighwoodTerrainView';
 import type { DevPerformanceStats, WorldBuildPhase, WorldBuildTiming } from '../DevPerformanceStats';
+import { VISUAL_STREAMING } from '../../config';
 
 export type WorldBuildMode = 'runtime' | 'inspection';
+export type WorldBuildOptions = {
+  readonly signal?: AbortSignal;
+  readonly frameBudgetMs?: number;
+  readonly batchCap?: number;
+};
+
+export function throwIfBuildCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new DOMException('Chunk build cancelled', 'AbortError');
+}
+
+export function nextFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof document !== 'undefined' && document.hidden) setTimeout(resolve, 0);
+    else if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => resolve());
+    else setTimeout(resolve, 0);
+  });
+}
 
 export class WorldChunkView {
   readonly root = new THREE.Group();
@@ -87,18 +105,41 @@ export class WorldBuilder {
     await this.assets.preload(this.assetKeys(layout));
   }
 
-  async build(layout: AnyWorldLayout, mode: WorldBuildMode = 'runtime'): Promise<WorldChunkView> {
+  async build(layout: AnyWorldLayout, mode: WorldBuildMode = 'runtime', options: WorldBuildOptions = {}): Promise<WorldChunkView> {
+    const { signal } = options;
+    throwIfBuildCancelled(signal);
     const view = new WorldChunkView(layout, this.retain(layout));
     const phases: WorldBuildTiming['phases'] = {};
     const totalStartedAt = this.devStats ? performance.now() : 0;
-    const measure = async <T>(phase: WorldBuildPhase, action: () => T | Promise<T>): Promise<T> => {
-      if (!this.devStats) return action();
-      const startedAt = performance.now();
-      try { return await action(); }
-      finally { phases[phase] = performance.now() - startedAt; }
+    const frameBudgetMs = Math.max(0, options.frameBudgetMs ?? VISUAL_STREAMING.buildFrameBudgetMs);
+    const batchCap = Math.max(1, Math.floor(options.batchCap ?? VISUAL_STREAMING.buildBatchCap));
+    let worstFrameMs = 0;
+    let worstFramePhase: WorldBuildPhase | null = null;
+    const recordFrame = (phase: WorldBuildPhase, elapsedMs: number): void => {
+      if (elapsedMs <= worstFrameMs) return;
+      worstFrameMs = elapsedMs;
+      worstFramePhase = phase;
+    };
+    const measure = async <T>(phase: WorldBuildPhase, action: () => T | Promise<T>, frameWork = false): Promise<T> => {
+      const startedAt = this.devStats ? performance.now() : 0;
+      try {
+        const result = await action();
+        throwIfBuildCancelled(signal);
+        return result;
+      } finally {
+        if (this.devStats) {
+          const elapsedMs = performance.now() - startedAt;
+          phases[phase] = elapsedMs;
+          if (frameWork) recordFrame(phase, elapsedMs);
+        }
+      }
     };
     try {
       await measure('prefetch', () => this.prefetch(layout));
+      throwIfBuildCancelled(signal);
+      await nextFrame();
+      throwIfBuildCancelled(signal);
+
       const terrain = new THREE.Group();
       terrain.name = `${layout.id.replace(':', '_')}_TerrainAndRoads`;
       view.root.add(terrain);
@@ -121,48 +162,92 @@ export class WorldBuilder {
         }
         if (layout.riftBanks) terrain.add(createRiftBanks(layout.riftBanks, layout.origin[0], this.materials.area4));
         for (const surface of layout.surfaces ?? []) terrain.add(createWorldSurface(surface, this.materials));
-      });
+      }, true);
+      throwIfBuildCancelled(signal);
+      await nextFrame();
+      throwIfBuildCancelled(signal);
 
       const landmarks = new THREE.Group();
       landmarks.name = `${layout.id.replace(':', '_')}_Props`;
       view.root.add(landmarks);
-      await measure('props', async () => {
-        const authored = await Promise.all(layout.props.map(async (placement) => this.createPlacement(layout, placement, mode)));
-        if (authored.length) landmarks.add(...authored);
-      });
+      const propsWorstFrame = await measure('props', () => this.buildPlacementsBudgeted(
+        layout, layout.props, mode, frameBudgetMs, batchCap, signal, landmarks,
+      ));
+      if (this.devStats) recordFrame('props', propsWorstFrame);
+      throwIfBuildCancelled(signal);
+      await nextFrame();
+      throwIfBuildCancelled(signal);
 
       const scatter = new THREE.Group();
       scatter.name = `${layout.id.replace(':', '_')}_Scatter`;
       view.root.add(scatter);
-      await measure('scatters', async () => {
-        const scattered = await Promise.all(layout.scatters.flatMap(expandWorldScatter).map(async (placement) => this.createPlacement(layout, placement, mode)));
-        if (scattered.length) scatter.add(...scattered);
-      });
+      const scattersWorstFrame = await measure('scatters', () => this.buildPlacementsBudgeted(
+        layout, layout.scatters.flatMap(expandWorldScatter), mode, frameBudgetMs, batchCap, signal, scatter,
+      ));
+      if (this.devStats) recordFrame('scatters', scattersWorstFrame);
+      throwIfBuildCancelled(signal);
+      await nextFrame();
+      throwIfBuildCancelled(signal);
+
       await measure('dressing', () => {
         if (mode === 'runtime') {
           batchWorldDressing(landmarks);
           batchWorldDressing(scatter);
         }
-      });
-
-      if (layout.kind === 'transition') {
-        let hingedGate = false;
-        for (const placement of layout.props) {
-          const definition: WorldPropDefinition = WORLD_PROP_CATALOG[placement.prop];
-          const object = view.root.getObjectByName(placement.name);
-          for (const leaf of definition.gate?.leaves ?? []) {
-            const node = object?.getObjectByName(leaf.node);
-            if (node) { view.addGateLeaf(node, leaf.openAngle); hingedGate = true; }
+        if (layout.kind === 'transition') {
+          let hingedGate = false;
+          for (const placement of layout.props) {
+            const definition: WorldPropDefinition = WORLD_PROP_CATALOG[placement.prop];
+            const object = view.root.getObjectByName(placement.name);
+            for (const leaf of definition.gate?.leaves ?? []) {
+              const node = object?.getObjectByName(leaf.node);
+              if (node) { view.addGateLeaf(node, leaf.openAngle); hingedGate = true; }
+            }
           }
+          if (!hingedGate) this.addLockedGateVisual(view, layout);
         }
-        if (!hingedGate) this.addLockedGateVisual(view, layout);
-      }
+      }, true);
+      throwIfBuildCancelled(signal);
       if (this.devStats) {
         const completedAt = performance.now();
-        this.devStats.recordBuild({ chunkId: layout.id, kind: layout.kind, phases, totalMs: completedAt - totalStartedAt }, completedAt);
+        this.devStats.recordBuild({
+          chunkId: layout.id, kind: layout.kind, phases, totalMs: completedAt - totalStartedAt, worstFrameMs, worstFramePhase,
+        }, completedAt);
       }
       return view;
     } catch (error) { view.dispose(); throw error; }
+  }
+
+  private async buildPlacementsBudgeted(
+    layout: AnyWorldLayout,
+    placements: readonly WorldPropPlacement[],
+    mode: WorldBuildMode,
+    frameBudgetMs: number,
+    batchCap: number,
+    signal: AbortSignal | undefined,
+    sink: THREE.Group,
+  ): Promise<number> {
+    const pending = [...placements];
+    let worstFrameMs = 0;
+    while (pending.length) {
+      throwIfBuildCancelled(signal);
+      const frameStart = performance.now();
+      while (pending.length) {
+        const batch = pending.splice(0, batchCap);
+        const results = await Promise.allSettled(batch.map((placement) => this.createPlacement(layout, placement, mode)));
+        for (const result of results) if (result.status === 'fulfilled') sink.add(result.value);
+        throwIfBuildCancelled(signal);
+        const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+        if (failed) throw failed.reason;
+        if (performance.now() - frameStart >= frameBudgetMs) break;
+      }
+      worstFrameMs = Math.max(worstFrameMs, performance.now() - frameStart);
+      if (pending.length) {
+        await nextFrame();
+        throwIfBuildCancelled(signal);
+      }
+    }
+    return worstFrameMs;
   }
 
   private async createPlacement(layout: AnyWorldLayout, placement: WorldPropPlacement, mode: WorldBuildMode, local = false): Promise<THREE.Object3D> {
