@@ -6,6 +6,14 @@ This revision incorporates [PR #91 — Reduce combat and respawn presentation sp
 merged as `1f2f717` and released as version `0.92.2`. It supersedes the earlier
 version of this document, whose enemy-presentation proposal predated that PR.
 
+It also incorporates [PR #92](https://github.com/ThibaultRT/Infuse-evergrowth/pull/92),
+merged as `8239d95`, which delivered the Phase 0 instrumentation, P0 and stats-enabled
+GitHub Pages builds, and [PR #93](https://github.com/ThibaultRT/Infuse-evergrowth/pull/93),
+merged as `acff284`, which changed minion speed and path-following behavior. Device
+observations are recorded in [`1-graphics.md`](../1-graphics.md). Open draft
+[PR #94](https://github.com/ThibaultRT/Infuse-evergrowth/pull/94) is **not** part of the
+merged baseline; its current-area/next-area candidate targeting is discussed under P9.
+
 This revision also incorporates a technical review of the previous plan. The main
 corrections:
 
@@ -35,25 +43,31 @@ corrections:
   batches, and each built batch is appended to `view.root` as it completes so
   cancellation reuses the existing disposal path.
 
-The findings below are code-derived hypotheses, not real-device profiling results.
-PR #91 explicitly left before/after frame-pacing measurements on the minimum iPhone
-target as follow-up work. Device traces remain the acceptance gate for the conditional
-proposals in this document.
+Except for the explicitly linked device observations, the findings below are code-derived
+hypotheses, not frame traces. The iPhone screenshots provide baseline evidence but do not
+capture minimum FPS, worst-frame duration, actual process memory, or cold-load time.
+Device traces remain the acceptance gate for the conditional proposals in this document.
 
 ## Problem Statement
 
 On mobile devices, the game exhibits very low FPS or short freezes at specific events:
 
 - **When approaching an area boundary** and the neighbor area's visuals are mounted/spawned.
+  The iPhone tester reported short movement drops down to 18 FPS, although the still
+  screenshots did not capture that minimum.
+- **During one idle session,** 18 FPS was reported for a longer duration. A follow-up
+  standing-idle session produced 30–55 FPS and did not reproduce it, so a minion-only
+  cause is not established.
 
 The area streaming system (`WorldVisualStreamingManager`) was designed to keep memory
 bounded by mounting only nearby chunks. The architecture is sound, but the **chunk
 construction cost is not yet amortized or cached**, so mounting can still concentrate
 substantial CPU work into a small number of frames.
 
-PR #91 already reduced combat, respawn, HUD, and DOM presentation spikes. It did not
-change world-chunk construction, chunk remounting, terrain generation, the world asset
-cache, or post-processing. Those remain the primary scope of this document.
+PR #91 already reduced combat, respawn, HUD, and DOM presentation spikes. PR #92 added
+device-readable instrumentation and P0, but did not change world-chunk construction,
+chunk remounting, terrain generation, the world asset cache, or post-processing. Those
+remain the primary scope of this document.
 
 Reference comparison: Devour Idle RPG (Unity) keeps its entire 14-area map loaded at all
 times. Unity pays scene construction cost once behind a loading screen, then uses static
@@ -288,6 +302,9 @@ behavior is retained, and no save schema changes are introduced.
 
 **Impact:** Moderate | **Effort:** Trivial | **Addresses:** RC-1 (per-placement overhead)
 
+**Status:** Implemented by PR #92. Regression coverage verifies that shared materials are
+prepared once at model load and are not flagged again by each instantiate call.
+
 #### Problem
 
 `WorldAssetLibrary.instantiate()` (`WorldAssetLibrary.ts`) clones the cached model with
@@ -331,6 +348,10 @@ next render.
 ### P1 — Amortize chunk building across frames and pre-compile before first appearance
 
 **Impact:** High | **Effort:** Moderate | **Addresses:** RC-1, RC-7
+
+**Device evidence:** A04 recorded 18 ms terrain + 23 ms props, and A01 recorded 17 ms
+scatter. This supports amortization. Initial 417/609 ms prefetch phases are dominated by
+I/O waits and are not evidence of equivalent synchronous CPU blocking.
 
 #### Problem
 
@@ -476,6 +497,10 @@ not a claimed current measurement.
 
 **Impact:** High | **Effort:** Moderate (reduced: no provider API change) | **Addresses:** RC-2
 
+**Device evidence:** visible transition builds reached #3 and #4 during repeated crossings,
+confirming reconstruction. Estimated world assets reached 171–250 MiB, so cold capacity
+must remain bounded and memory-measured rather than assumed safe.
+
 #### Problem
 
 Walking back and forth across a boundary destroys and fully rebuilds the same chunk.
@@ -559,6 +584,10 @@ revision's optional `park()`/`resume()` provider extension and the associated
 
 **Impact:** Conditional | **Effort:** Low for measurement, Moderate for reuse |
 **Addresses:** RC-4
+
+**Device evidence:** no large kill spike was perceived, the activation maximum stayed at 2,
+and average view-construction cost was low. Stage 2 is not justified yet. Maxima of 7 and
+18 disposals remain relevant, but maximum disposal CPU must be measured before acting.
 
 #### Superseded Approach
 
@@ -727,6 +756,10 @@ texture warm-up from RC-7 — time to finish before the chunk becomes visible.
 
 **Impact:** Moderate | **Effort:** Low | **Addresses:** RC-5
 
+**Device evidence:** Full and Reduced captures confirmed the expected ~2.04× pixel-count
+ratio, but scene residency, enemies and post-processing also changed. They do not support
+an MSAA or bloom quality decision.
+
 #### Problem
 
 `PostStack` renders into HalfFloat composer targets with `samples: 4` MSAA, then runs
@@ -783,6 +816,10 @@ texel of the main render.
 
 **Impact:** Low–Moderate | **Effort:** Trivial (config-only) | **Addresses:** RC-3
 
+**Device evidence:** evictions rose from 0 to 342 alongside repeated rebuilds, which is
+consistent with churn. The captures do not identify same-asset eviction/reactivation pairs,
+so they do not yet justify increasing the budget.
+
 #### Problem
 
 The 64 MB budget counts **decoded memory**: `estimatedAssetBytes()` sums geometry
@@ -824,12 +861,78 @@ working set by the snapshot's estimated (decoded) bytes, never by file sizes.
 
 ---
 
+### P9 — Minion navigation cost: original proposal superseded; measure before optimizing
+
+**Impact:** Unknown | **Effort:** Low for measurement, Moderate for any later optimization |
+**Addresses:** the reported sustained idle-FPS hypothesis
+
+#### Status and corrected scope
+
+The original suggestion was to restrict minion polling/target selection to one area instead
+of the whole map. **That suggestion is superseded as a standalone proposal.** Open draft
+[PR #94](https://github.com/ThibaultRT/Infuse-evergrowth/pull/94) already proposes changing
+candidate selection to living targets in the minion's current area, then only the next unlocked area
+when the current area is clear. It must not be duplicated by a separate performance PR.
+
+PR #94 reduces the **candidate count**, not the **polling frequency**: the 1.5-second route
+refresh and `WorldNavigation.nearestRoute()` graph search remain. Merged PR #93 avoids
+replacing an unchanged path, but still computes the candidate route before that check.
+Consequently, PR #94 may reduce CPU cost, but its effect is unmeasured and it is not in the
+merged baseline at this revision.
+
+The device follow-up produced 30–55 FPS while standing idle with an active minion and did
+not reproduce the earlier sustained 18 FPS. A continuous five-minute no-input interval was
+not verified, so the anti-idle transition was not observed. The earlier drop cannot be
+assigned to the minion alone.
+
+#### Specification
+
+**Stage 1 — instrument before changing behavior:**
+
+1. Add dev-only total/maximum timings for session simulation, runtime updates, minion AI,
+   and navigation; record navigation call count, candidate count, and each active minion's
+   area/mode relative to the hero.
+2. Record worst-frame duration alongside these counters, plus hero auto-attack activity and
+   save duration, so remote combat can be distinguished from rendering/compositing cost.
+3. Capture the same idle and remote-combat routes on the latest `main` after PR #94 merges.
+   Record a continuous no-input interval automatically so the anti-idle transition does not
+   require a disruptive input.
+4. Compare against the stats overlay hidden as well as visible; the large mobile overlay is
+   a possible confound, not a proven cause.
+
+**No production behavior change is authorized by Stage 1.**
+
+**Stage 2 — only if traces show material navigation cost:**
+
+- Avoid computing a replacement route when the existing living target and path remain valid,
+  especially while already in attack range. Any change to the 1.5-second interval must be a
+  measured, tunable decision rather than an assumed win.
+- Evaluate cached target-node lookups or an earlier graph-search exit. Current/next-area
+  candidate restriction belongs to PR #94 and is not a new P9 implementation task.
+- Preserve cross-area minion simulation, stable kill ownership, sequential area progression,
+  combat responsiveness, and the anti-idle safeguard. Do not disable remote simulation merely
+  to improve the hero's frame rate.
+
+#### Acceptance Criteria
+
+- [ ] Device traces demonstrate a material CPU/frame-pacing benefit before Stage 2 is approved.
+- [ ] PR #94's Area 1 → 2 → 3 → 4 target sequence and all existing minion regressions remain valid.
+- [ ] Active minions and engaged enemies continue simulating across unlocked areas without mounted views.
+- [ ] Worst-frame and average FPS improve without unacceptable target staleness, stuck movement, or combat delay.
+- [ ] `npm run check` passes.
+
+---
+
 ## Implementation Order
 
 Each code phase should be a separate PR with a `package.json` version bump per
 `AGENTS.md`. Device measurement is an entry criterion, not a final afterthought.
 
 ### Phase 0 — Device-readable timing baseline (no behavior change)
+
+**Status:** instrumentation implemented by PR #92; baseline partially captured in
+[`1-graphics.md`](../1-graphics.md). Cold counts arrive with P2. Worst-frame, simulation/
+navigation, actual-memory and cold-load measurements remain outstanding.
 
 - Add dev-only per-phase build timings (prefetch, terrain, props, scatters, dressing,
   total build) plus the cache snapshot (estimated/unused bytes, evictions) and
@@ -842,10 +945,16 @@ Each code phase should be a separate PR with a `package.json` version bump per
 
 ### Phase 1 — Cheap win
 
+**Status:** P0 implemented by PR #92.
+
 - **P0** — Hoist shared-material preparation to model load. Low risk, no visual change,
   removes per-placement shader revalidation.
 
 ### Phase 2 — Fix the primary mount spike
+
+**Status:** next evidence-backed candidate. Start with P1 and worst-frame measurements.
+Evaluate P5 in the same device series, but do not increase distances automatically because
+estimated world assets already reached 171–250 MiB.
 
 - **P1** — Time-budgeted amortized build with cancellation, progressive root assembly,
   and pre-compile/texture warm-up before first appearance.
@@ -853,16 +962,19 @@ Each code phase should be a separate PR with a `package.json` version bump per
 
 ### Phase 3 — Avoid paying for the same build repeatedly
 
+**Status:** follow P1 with a bounded, memory-gated experiment; rebuild counts justify measuring it.
+
 - **P2** — Cold cache with the simplified detach/reattach path: area-only capacity,
   transitions always retained, no provider API change.
 
 ### Phase 4 — Address measured residual costs
 
-- **P3 Stage 1** — Review enemy-view counters; implement Stage 2 bounded reuse only if
-  the traces show a material remaining spike.
-- **P6** — Composer MSAA 4×→2× first; a bloom resolution reduction is an explicit,
-  visually validated extra, decided only if MSAA alone is insufficient.
-- **P7** — Asset cache budget, only if snapshot traces show eviction thrashing.
+- **P3 Stage 1** — review enemy-view counters; current evidence does not justify Stage 2.
+- **P6** — Composer MSAA 4×→2× only after a controlled device comparison; bloom reduction
+  remains a separate visually validated extra.
+- **P7** — asset cache budget only after same-asset eviction/reactivation traces show thrashing.
+- **P9 Stage 1** — measure minion simulation/navigation after PR #94 merges; the original
+  whole-map candidate restriction is superseded and must not be reimplemented.
 
 P4 stays withdrawn regardless of phase; terrain is revisited only through
 height-preserving approaches, and only if Phase 0 timings prove terrain generation is a
@@ -980,3 +1092,5 @@ renderer-neutral data/domain modules.
 - No unbounded pre-warming of all 131 enemy views and no global 5 Hz enemy-sync
   throttle in the current plan.
 - No delaying on-demand combat presentation to satisfy a proximity budget.
+- No duplicating PR #94's current/next-area candidate targeting, and no disabling remote
+  minion simulation as a performance fix (P9).
