@@ -22,6 +22,8 @@ try {
     vite.ssrLoadModule('/src/rendering/environment/WorldAssetLibrary.ts'), vite.ssrLoadModule('/src/rendering/environment/WorldVisualStreamingManager.ts'),
     vite.ssrLoadModule('/src/rendering/environment/LayoutVisualProvider.ts'), vite.ssrLoadModule('/src/rendering/DevPerformanceStats.ts'),
   ]);
+  const { WorldBuilder, nextFrame } = await vite.ssrLoadModule('/src/rendering/environment/WorldBuilder.ts');
+  const { VISUAL_STREAMING } = await vite.ssrLoadModule('/src/config.ts');
   const { WorldUiManager } = await vite.ssrLoadModule('/src/rendering/WorldUiManager.ts');
   const { RespawnIndicators } = await vite.ssrLoadModule('/src/rendering/presenters/RespawnIndicators.ts');
   const { browserClock } = await vite.ssrLoadModule('/src/game/PlatformAdapters.ts');
@@ -274,12 +276,14 @@ try {
     library.dispose();
   });
 
-  await check('Dev performance stats retain build counts and enemy frame maxima', () => {
+  await check('Dev performance stats retain build counts, worst frames and enemy frame maxima', () => {
     const stats = new DevPerformanceStats();
-    stats.recordBuild({ chunkId: 'area:1', kind: 'area', phases: { terrain: 4 }, totalMs: 10 }, 100);
-    stats.recordBuild({ chunkId: 'area:1', kind: 'area', phases: { terrain: 3 }, totalMs: 8 }, 200);
+    stats.recordBuild({ chunkId: 'area:1', kind: 'area', phases: { terrain: 4 }, totalMs: 10, worstFrameMs: 7, worstFramePhase: 'terrain' }, 100);
+    stats.recordBuild({ chunkId: 'area:1', kind: 'area', phases: { terrain: 3 }, totalMs: 8, worstFrameMs: 3, worstFramePhase: 'props' }, 200);
     assert.equal(stats.buildSnapshot[0].count, 2);
     assert.equal(stats.buildSnapshot[0].phases.terrain, 3);
+    assert.equal(stats.buildSnapshot[0].worstFrameMs, 7);
+    assert.equal(stats.buildSnapshot[0].worstFramePhase, 'terrain');
     stats.recordEnemyActivation('proximity', 3);
     stats.recordEnemyActivation('on-demand', 2);
     stats.recordEnemyDeactivation(1);
@@ -294,14 +298,154 @@ try {
     assert.equal(snapshot.maximumDisposals, 1);
   });
 
+  await check('Hidden documents use a timer fallback instead of waiting for animation frames', async () => {
+    const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const originalFrame = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    let frameRequests = 0, timeout;
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: { hidden: true } });
+    Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, value: () => { frameRequests++; throw new Error('Hidden documents must not request animation frames'); } });
+    try {
+      await Promise.race([
+        nextFrame(),
+        new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('Hidden frame fallback stayed pending')), 100); }),
+      ]);
+      assert.equal(frameRequests, 0);
+    } finally {
+      clearTimeout(timeout);
+      if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument); else delete globalThis.document;
+      if (originalFrame) Object.defineProperty(globalThis, 'requestAnimationFrame', originalFrame); else delete globalThis.requestAnimationFrame;
+    }
+  });
+
+  await check('Placement builds enforce the wall-clock budget and hard batch cap', async () => {
+    assert.equal(VISUAL_STREAMING.buildFrameBudgetMs, 8);
+    assert.equal(VISUAL_STREAMING.buildBatchCap, 40);
+    const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const originalFrame = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const originalNow = Object.getOwnPropertyDescriptor(performance, 'now');
+    let now = 0, frames = 0, active = 0, maxActive = 0;
+    Object.defineProperty(performance, 'now', { configurable: true, value: () => now });
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: { hidden: false } });
+    Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, value: (callback) => {
+      frames++; now += 16; queueMicrotask(() => callback(now)); return frames;
+    } });
+    try {
+      const builder = new WorldBuilder({}, {});
+      builder.createPlacement = async () => {
+        active++; maxActive = Math.max(maxActive, active); now += .125;
+        await Promise.resolve(); active--;
+        return new THREE.Object3D();
+      };
+      const sink = new THREE.Group();
+      const placements = Array.from({ length: 85 }, (_, index) => ({ name: `placement-${index}` }));
+      const worstFrame = await builder.buildPlacementsBudgeted({}, placements, 'runtime', 8, 40, undefined, sink);
+      assert.equal(maxActive, 40);
+      assert.equal(frames, 1);
+      assert.equal(sink.children.length, 85);
+      near(worstFrame, 10);
+    } finally {
+      if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument); else delete globalThis.document;
+      if (originalFrame) Object.defineProperty(globalThis, 'requestAnimationFrame', originalFrame); else delete globalThis.requestAnimationFrame;
+      if (originalNow) Object.defineProperty(performance, 'now', originalNow); else delete performance.now;
+    }
+  });
+
+  await check('Cancelled placement batches dispose every partial view and release retained assets', async () => {
+    const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const originalFrame = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: { hidden: false } });
+    Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, value: (callback) => { queueMicrotask(() => callback(0)); return 1; } });
+    try {
+      let releases = 0, disposedGeometries = 0, disposedMaterials = 0;
+      const assets = { retain: () => () => { releases++; }, preload: async () => {} };
+      const builder = new WorldBuilder(assets, {});
+      const controller = new AbortController(), created = [];
+      builder.createPlacement = async () => {
+        const geometry = new THREE.BoxGeometry(), material = new THREE.MeshBasicMaterial();
+        geometry.addEventListener('dispose', () => disposedGeometries++);
+        material.addEventListener('dispose', () => disposedMaterials++);
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.userData.worldOwnedGeometry = true; mesh.userData.worldOwnedMaterial = true;
+        created.push(mesh);
+        if (created.length === 1) controller.abort();
+        return mesh;
+      };
+      const layout = {
+        id: 'area:test', kind: 'area', areaId: 1, origin: [0, 0, 0], terrain: 'rift', roads: [], surfaces: [], scatters: [],
+        props: Array.from({ length: 3 }, (_, index) => ({ name: `partial-${index}`, prop: 'prop.barrel', position: [0, 0, 0] })),
+      };
+      await assert.rejects(builder.build(layout, 'runtime', { signal: controller.signal, batchCap: 2 }), { name: 'AbortError' });
+      assert.equal(created.length, 2);
+      assert.equal(disposedGeometries, 2);
+      assert.equal(disposedMaterials, 2);
+      assert.equal(releases, 1);
+    } finally {
+      if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument); else delete globalThis.document;
+      if (originalFrame) Object.defineProperty(globalThis, 'requestAnimationFrame', originalFrame); else delete globalThis.requestAnimationFrame;
+    }
+  });
+
+  await check('Streaming cancellation is atomic and permits a clean retry', async () => {
+    const scene = new THREE.Scene(), pending = [];
+    let createCalls = 0, disposals = 0;
+    const instant = (id, kind) => ({ id, kind, prefetch: async () => {}, create: () => ({ root: new THREE.Group() }) });
+    const destination = {
+      id: 'area:2', kind: 'area', prefetch: async () => {},
+      create: (signal) => {
+        createCalls++;
+        const root = new THREE.Group();
+        let resolve, reject;
+        const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+        pending.push({ signal, root, resolve, reject });
+        signal.addEventListener('abort', () => reject(new DOMException('Chunk build cancelled', 'AbortError')), { once: true });
+        return promise;
+      },
+    };
+    const streaming = new WorldVisualStreamingManager(
+      scene, [{ id: 1 }, { id: 2 }], [{ id: 'c', areaAId: 1, areaBId: 2, x: 0, z: 0 }],
+      [instant('area:1', 'area'), instant('transition:c', 'transition'), destination],
+      { prefetchDistance: 10, mountDistance: 5, unmountDistance: 10 },
+    );
+    try {
+      streaming.update(1, { x: 100, z: 100 }); await new Promise(setImmediate);
+      streaming.update(1, { x: 0, z: 0 }); await new Promise(setImmediate);
+      assert.equal(createCalls, 1);
+      assert.equal(pending[0].root.parent, null);
+      assert.equal(streaming.areaIsMounted(2), false);
+      streaming.update(1, { x: 100, z: 100 });
+      assert.equal(pending[0].signal.aborted, true);
+      await new Promise(setImmediate);
+      streaming.update(1, { x: 0, z: 0 }); await new Promise(setImmediate);
+      assert.equal(createCalls, 2);
+      assert.equal(pending[1].root.parent, null);
+      pending[1].resolve({ root: pending[1].root, dispose: () => { disposals++; } });
+      assert.equal(pending[1].root.parent, null);
+      await new Promise(setImmediate);
+      assert.equal(pending[1].root.parent, scene);
+      assert.equal(scene.children.filter((child) => child === pending[1].root).length, 1);
+      assert.equal(streaming.areaIsMounted(2), true);
+      streaming.update(1, { x: 100, z: 100 });
+      assert.equal(pending[1].root.parent, null);
+      assert.equal(disposals, 1);
+      assert.equal(streaming.areaIsMounted(2), false);
+    } finally {
+      for (const request of pending) if (!request.signal.aborted) request.reject(new DOMException('Chunk build cancelled', 'AbortError'));
+      streaming.dispose();
+    }
+  });
+
   await check('Provider and streaming teardown dispose late mounts and release prefetch leases', async () => {
-    let leases = 0, views = 0, finish;
+    let leases = 0, views = 0, finish, buildSignal;
     const builder = { retain: () => { leases++; return () => leases--; }, prefetch: async () => {},
-      build: () => new Promise((resolve) => { finish = () => resolve({ root: new THREE.Group(), dispose: () => views++ }); }) };
+      build: (_layout, _mode, options) => {
+        buildSignal = options.signal;
+        return new Promise((resolve) => { finish = () => resolve({ root: new THREE.Group(), dispose: () => views++ }); });
+      } };
     const provider = createLayoutVisualProvider({ kind: 'area', areaId: 1 }, builder);
     const streaming = new WorldVisualStreamingManager(new THREE.Scene(), [{ id: 1 }], [], [provider], { prefetchDistance: 1, mountDistance: 1, unmountDistance: 2 });
     streaming.update(1, { x: 0, z: 0 }); await new Promise(setImmediate);
-    assert.equal(leases, 1); streaming.dispose(); finish(); await new Promise(setImmediate);
+    assert.equal(leases, 1); assert.ok(buildSignal);
+    streaming.dispose(); assert.equal(buildSignal.aborted, true); finish(); await new Promise(setImmediate);
     assert.equal(leases, 0); assert.equal(views, 1); assert.equal(streaming.snapshot.mountedAreaIds.size, 0);
   });
 } finally {

@@ -1,6 +1,6 @@
 import type { AnyWorldLayout } from '../../data/world/WorldLayout';
 import type { VisualChunkProvider } from './WorldVisualStreamingManager';
-import { WorldBuilder, type WorldChunkView } from './WorldBuilder';
+import { WorldBuilder, throwIfBuildCancelled, type WorldChunkView } from './WorldBuilder';
 
 export type LayoutVisualProviderHooks = {
   readonly onCreated?: (view: WorldChunkView) => void;
@@ -28,10 +28,14 @@ export function createLayoutVisualProvider(
       generation++;
       releasePrefetch?.(); releasePrefetch = undefined;
     },
-    create: async () => {
-      const view = await (await builder).build(layout);
-      try { hooks.onCreated?.(view); }
-      catch (error) { view.dispose(); throw error; }
+    create: async (signal) => {
+      const ready = await builder;
+      throwIfBuildCancelled(signal);
+      const view = await ready.build(layout, 'runtime', { signal });
+      try {
+        throwIfBuildCancelled(signal);
+        hooks.onCreated?.(view);
+      } catch (error) { view.dispose(); throw error; }
       let disposed = false;
       return {
         root: view.root,
