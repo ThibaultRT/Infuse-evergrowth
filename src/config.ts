@@ -97,6 +97,7 @@ export const BASE_HERO_MAX_HP = balance.hero.baseMaxHp;
 export const BASE_HERO_BLUNT_ATTACK = balance.hero.baseBluntAttack;
 export const BASE_HERO_REGEN = balance.hero.baseRegenHpPerSecond;
 export const HERO_SPEED = balance.hero.moveSpeed;
+export const MINION_SPEED = balance.minions.moveSpeed;
 export const BASE_HERO_SPEED_RAW = balance.hero.baseSpeedRaw;
 export const SPEED_RAW_SCALE = balance.hero.speedRawScale;
 export const SPEED_RAW_TARGET = balance.hero.speedRawTarget;

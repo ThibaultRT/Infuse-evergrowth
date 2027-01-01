@@ -11,7 +11,7 @@ const layerTwoTarget = Math.round(maximumWithBonuses(authored[1]) * 0.8 / 1000) 
 const layerThreeTarget = Math.round(maximumWithBonuses(authored[2]) * 0.8 / 1000) * 1000;
 export const SOUL_LAYER_REGISTRY: SoulLayerMetadata[] = Array.from({ length: 10 }, (_, index) => {
   const layer = index + 1;
-  const thresholds = [0, 84292, layerTwoTarget, layerThreeTarget, 2500000, 6000000, 14000000, 30000000, 60000000, 110000000];
+  const thresholds = [0, 30000, layerTwoTarget, layerThreeTarget, 2500000, 6000000, 14000000, 30000000, 60000000, 110000000];
   return { layer, name: authored[index]?.name ?? `Layer ${layer}`, unlockXp: layer === 1 ? 0 : thresholds[index], authored: Boolean(authored[index]) };
 });
 export const SOUL_LAYERS = authored;

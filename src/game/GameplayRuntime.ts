@@ -273,7 +273,13 @@ export class GameplayRuntime {
       if ((gate.areaAId !== minion.areaId && gate.areaBId !== minion.areaId) || !this.options.unlockedAreas.includes(gate.requiredUnlockedAreaId)) return false;
       return this.navigation.crossingWalkable(gate, candidate, this.options.unlockedAreas);
     });
-    if (!crossing) return false;
+    if (!crossing) {
+      const slideX = { x: candidate.x, z: minion.position.z };
+      const slideZ = { x: minion.position.x, z: candidate.z };
+      if (this.navigation.valid(minion.areaId, slideX, this.options.unlockedAreas)) minion.position = slideX;
+      else if (this.navigation.valid(minion.areaId, slideZ, this.options.unlockedAreas)) minion.position = slideZ;
+      return false;
+    }
     const other = crossing.areaAId === minion.areaId ? crossing.areaBId : crossing.areaAId;
     if (this.navigation.valid(other, candidate, this.options.unlockedAreas)) { minion.areaId = other; minion.position = candidate; return true; }
     // A crossing's authored deck may span the space between playable footprints.
