@@ -5,7 +5,7 @@ import { statTotal } from '../domain/stats/StatSources';
 import { affinityDamage } from '../domain/combat/Affinity';
 import { CombatSystem } from './CombatSystem';
 import { attackProfile } from './EquipmentSystem';
-import { heroCriticalChance, heroCriticalDamageMultiplier, heroRegen, heroSpeed } from './HeroStatProjection';
+import { heroCriticalChance, heroCriticalDamageMultiplier, heroRegen, minionSpeed } from './HeroStatProjection';
 import type { GameplayRuntime, RuntimeSpawn } from '../game/GameplayRuntime';
 import type { DamageType, SavedMinion, SaveData, WeaponSlotId } from '../types';
 
@@ -81,7 +81,7 @@ export class MinionAISystem {
       intent.mode = 'moving';
       while (intent.waypoint < intent.path.length && this.canAdvanceWaypoint(minion, intent)) intent.waypoint++;
       const waypoint = intent.path[intent.waypoint];
-      if (!waypoint || !this.runtime.moveMinion(minion, waypoint, heroSpeed(minion.stats) * dt)) intent.stuckFor += dt;
+      if (!waypoint || !this.runtime.moveMinion(minion, waypoint, minionSpeed(minion.stats) * dt)) intent.stuckFor += dt;
       else if (Math.hypot(minion.position.x - intent.lastX, minion.position.z - intent.lastZ) > .1) intent.stuckFor = 0;
       intent.lastX = minion.position.x; intent.lastZ = minion.position.z;
       if (intent.stuckFor > 1.5) { intent.seekAfter = 0; intent.stuckFor = 0; }

@@ -79,7 +79,7 @@ For each authored layer:
 3. sum the full-layer maximum XP value;
 4. set the unlock target at approximately 80% of that value, rounded to a clean balance value when useful.
 
-The original 30 Layer 1 nodes represent approximately 105,365 weighted XP when fully maxed. `SC-M01` adds 90 XP to that maximum; the published Layer 1 -> 2 target remains **84,292 XP** so existing saves do not relock Layer 2.
+The original 30 Layer 1 nodes represent approximately 105,365 weighted XP when fully maxed. `SC-M01` adds 90 XP to that maximum; the published Layer 1 -> 2 target is **30,000 XP** so existing saves do not relock Layer 2.
 
 Layer 2 should target roughly 3x the economic scale of Layer 1. Its final Layer 2 -> 3 threshold must be recalculated from the authored Layer 2 JSON rather than copied from a provisional estimate.
 

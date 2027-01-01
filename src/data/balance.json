@@ -134,6 +134,7 @@
   "minions": {
     "activeCapacity": 3,
     "healthMultiplier": 2,
+    "moveSpeed": 3,
     "attackRangeMeters": 2.15,
     "innateAttackCooldownSeconds": 1.1,
     "recoveryStartFraction": 0.3,

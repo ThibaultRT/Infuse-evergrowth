@@ -6,7 +6,7 @@ import { statTotal } from '../domain/stats/StatSources';
 import { EQUIPMENT_BY_ID } from '../domain/items/EquipmentCatalog';
 import { equipmentDamage, equipmentDefense } from '../domain/items/EquipmentProgression';
 import { applyEquipmentCopies, attackProfile, equippedDefense } from './EquipmentSystem';
-import { heroBlockChance, heroCriticalChance, heroCriticalDamageMultiplier, heroEvasionChance, heroRegen, heroSpeed } from './HeroStatProjection';
+import { heroBlockChance, heroCriticalChance, heroCriticalDamageMultiplier, heroEvasionChance, heroRegen, minionSpeed } from './HeroStatProjection';
 import type { DamageType, EquipmentSlotId, InventoryState, LootType, MinionSlotId, SaveData, SavedMinion, SoulType } from '../types';
 
 export type MinionSummary = Readonly<{
@@ -113,7 +113,7 @@ export class MinionSystem {
       return {
       id: minion.id, slotId: minion.slotId, active: true, color: minion.color, areaId: minion.areaId, position: { ...minion.position }, hp: minion.hp,
       maxHp: statTotal(minion.stats.maxHp), respawnAt: minion.respawnAt,
-      stats: { regenPerSecond: heroRegen(minion.stats), speedMetersPerSecond: heroSpeed(minion.stats), attackByType, defenseByType,
+      stats: { regenPerSecond: heroRegen(minion.stats), speedMetersPerSecond: minionSpeed(minion.stats), attackByType, defenseByType,
         criticalChancePercent: heroCriticalChance(minion.stats) * 100, criticalDamageBonusPercent: (heroCriticalDamageMultiplier(minion.stats) - 1) * 100,
         blockChancePercent: heroBlockChance(minion.stats) * 100, evasionChancePercent: heroEvasionChance(minion.stats) * 100 },
       kills: { hp: minion.stats.maxHp.additive.kills ?? 0, regen: minion.stats.regen.additive.kills ?? 0,
