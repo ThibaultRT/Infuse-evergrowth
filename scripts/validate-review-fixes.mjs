@@ -22,6 +22,9 @@ try {
     vite.ssrLoadModule('/src/rendering/environment/WorldAssetLibrary.ts'), vite.ssrLoadModule('/src/rendering/environment/WorldVisualStreamingManager.ts'),
     vite.ssrLoadModule('/src/rendering/environment/LayoutVisualProvider.ts'), vite.ssrLoadModule('/src/rendering/DevPerformanceStats.ts'),
   ]);
+  const { WorldUiManager } = await vite.ssrLoadModule('/src/rendering/WorldUiManager.ts');
+  const { RespawnIndicators } = await vite.ssrLoadModule('/src/rendering/presenters/RespawnIndicators.ts');
+  const { browserClock } = await vite.ssrLoadModule('/src/game/PlatformAdapters.ts');
   const now = new Date(2026, 8, 25, 12).getTime();
   let time = now;
   const clock = { now: () => time, date: () => new Date(time) };
@@ -172,6 +175,46 @@ try {
     assert.equal(projection.soulCatcherAvailable, false);
     assert.equal(projection.highestUnlockedSoulLayer, 1);
     assert.equal(projection.hasUnlockedMinionSlots, false);
+  });
+
+  await check('Respawn indicators follow camera movement while countdown state stays throttled', () => {
+    const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const originalNow = browserClock.now;
+    const makeElement = () => {
+      const classes = new Set(['group-respawn', 'hidden']);
+      const progress = { style: {} }, timer = { textContent: '' };
+      return { style: {}, className: '', innerHTML: '', progress, timer,
+        classList: { add: (name) => classes.add(name), remove: (name) => classes.delete(name), toggle: (name, force) => { if (force) classes.add(name); else classes.delete(name); } },
+        querySelector: (selector) => selector === '.respawn-progress' ? progress : timer, remove() {} };
+    };
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: { createElement: makeElement } });
+    try {
+      time = now;
+      browserClock.now = () => time;
+      const camera = new THREE.PerspectiveCamera(48, 390 / 844, .1, 180);
+      camera.position.set(0, 10, 20); camera.lookAt(0, 0, 0); camera.updateMatrixWorld(true);
+      const worldUi = new WorldUiManager(camera, { clientWidth: 390, clientHeight: 844 }, {});
+      const member = { def: { id: 'crystal', areaId: 1, tier: 'crystal' }, spawnPosition: new THREE.Vector3(), presentationActive: true, alive: false, deathPresentationRemaining: 0 };
+      const state = { spawns: { crystal: { respawnAt: time + 10000, defeatedAt: time } } };
+      const children = [], host = { append: (element) => children.push(element) };
+      const indicators = new RespawnIndicators([member], host, state, worldUi);
+      const element = children[0];
+      indicators.update(1);
+      const firstTransform = element.style.transform, firstCountdown = element.timer.textContent;
+      assert.ok(firstTransform.includes('translate3d'));
+      assert.equal(element.style.left, '0px'); assert.equal(element.style.top, '0px');
+      camera.position.x = 2; camera.updateMatrixWorld(true);
+      time += 16; indicators.update(1);
+      assert.notEqual(element.style.transform, firstTransform);
+      assert.equal(element.timer.textContent, firstCountdown);
+      assert.equal(element.style.left, '0px'); assert.equal(element.style.top, '0px');
+      time += 1100; indicators.update(1);
+      assert.notEqual(element.timer.textContent, firstCountdown);
+      indicators.dispose();
+    } finally {
+      browserClock.now = originalNow;
+      if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument); else delete globalThis.document;
+    }
   });
 
   await check('Combat effects reuse meshes, materials and shared geometries', () => {

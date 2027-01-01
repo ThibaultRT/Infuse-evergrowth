@@ -11,6 +11,14 @@ export class WorldUiManager {
   constructor(private readonly camera: THREE.Camera, private readonly canvas: HTMLCanvasElement, private readonly host: HTMLElement) {}
 
   project(position: THREE.Vector3, element: HTMLElement, yOffset = 0): boolean {
+    return this.projectInternal(position, element, yOffset, false);
+  }
+
+  projectAnchored(position: THREE.Vector3, element: HTMLElement, yOffset = 0): boolean {
+    return this.projectInternal(position, element, yOffset, true);
+  }
+
+  private projectInternal(position: THREE.Vector3, element: HTMLElement, yOffset: number, useTransform: boolean): boolean {
     this.projected.copy(position); this.projected.y += yOffset; this.projected.project(this.camera);
     const shown = this.projected.z >= -1 && this.projected.z <= 1 && this.projected.x >= -1.08 && this.projected.x <= 1.08 && this.projected.y >= -1.08 && this.projected.y <= 1.08;
     const visibility = shown ? 'visible' : 'hidden';
@@ -18,8 +26,15 @@ export class WorldUiManager {
     if (!shown) return false;
     const left = `${(this.projected.x * .5 + .5) * this.canvas.clientWidth}px`;
     const top = `${(-this.projected.y * .5 + .5) * this.canvas.clientHeight}px`;
-    if (element.style.left !== left) element.style.left = left;
-    if (element.style.top !== top) element.style.top = top;
+    if (useTransform) {
+      if (element.style.left !== '0px') element.style.left = '0px';
+      if (element.style.top !== '0px') element.style.top = '0px';
+      const transform = `translate3d(${left}, ${top}, 0) translate(-50%, -50%)`;
+      if (element.style.transform !== transform) element.style.transform = transform;
+    } else {
+      if (element.style.left !== left) element.style.left = left;
+      if (element.style.top !== top) element.style.top = top;
+    }
     return true;
   }
 
