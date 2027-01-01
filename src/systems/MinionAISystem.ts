@@ -12,7 +12,7 @@ import type { DamageType, SavedMinion, SaveData, WeaponSlotId } from '../types';
 export type MinionMode = 'seeking' | 'moving' | 'attacking' | 'recovering' | 'dead' | 'paused';
 export type MinionAttack = { minionId: string; spawnId: string; amount: number; damageType: DamageType; slot: WeaponSlotId; itemId: string };
 type Intent = { mode: MinionMode; targetId: string | null; path: { x: number; z: number }[]; waypoint: number; seekAfter: number; stuckFor: number;
-  defendUntil: number; lastX: number; lastZ: number; combat: CombatSystem; routeKey: string };
+  defendUntil: number; lastX: number; lastZ: number; combat: CombatSystem; routeKey: string; forceReroute: boolean };
 
 /** Transient intent and independent attack schedules; live position/HP stay in GameplayRuntime's roster. */
 export class MinionAISystem {
@@ -25,7 +25,7 @@ export class MinionAISystem {
     let intent = this.intents.get(minion.id);
     if (!intent) {
       intent = { mode: minion.respawnAt === null ? 'seeking' : 'dead', targetId: null, path: [], waypoint: 0, seekAfter: 0,
-        stuckFor: 0, defendUntil: 0, lastX: minion.position.x, lastZ: minion.position.z, combat: new CombatSystem(), routeKey: '' };
+        stuckFor: 0, defendUntil: 0, lastX: minion.position.x, lastZ: minion.position.z, combat: new CombatSystem(), routeKey: '', forceReroute: false };
       this.intents.set(minion.id, intent);
     }
     return intent;
@@ -63,13 +63,16 @@ export class MinionAISystem {
       this.runtime.regenerateMinion(minion.id, heroRegen(minion.stats) * (intent.mode === 'recovering' ? HERO_OUT_OF_COMBAT_REGEN_MULTIPLIER : 1) * dt);
       if (intent.mode === 'recovering') continue;
       const currentTarget = intent.targetId ? this.runtime.spawnById.get(intent.targetId) : null;
-      const invalid = !currentTarget?.alive || routeKey !== intent.routeKey || intent.seekAfter <= this.elapsed;
+      const targetLost = !currentTarget?.alive;
+      const invalid = targetLost || routeKey !== intent.routeKey || intent.seekAfter <= this.elapsed;
       if (invalid) {
         const candidates = threats.length ? threats : this.runtime.spawns.filter((spawn) => spawn.alive);
         const route = candidates.length ? this.runtime.navigation.nearestRoute(minion.areaId, minion.position,
           candidates.map((spawn) => ({ id: spawn.id, areaId: spawn.definition.areaId, position: spawn.position })), this.state.unlockedAreas) : null;
-        intent.targetId = route?.targetId ?? null; intent.path = route?.waypoints ?? []; intent.waypoint = 0;
-        intent.seekAfter = this.elapsed + 1.5; intent.routeKey = routeKey; intent.stuckFor = 0;
+        if (intent.forceReroute || targetLost || routeKey !== intent.routeKey || route?.targetId !== intent.targetId) {
+          intent.targetId = route?.targetId ?? null; intent.path = route?.waypoints ?? []; intent.waypoint = 0; intent.stuckFor = 0;
+        }
+        intent.seekAfter = this.elapsed + 1.5; intent.routeKey = routeKey; intent.forceReroute = false;
       }
       const target = intent.targetId ? this.runtime.spawnById.get(intent.targetId) : null;
       if (!target?.alive) { intent.mode = 'seeking'; continue; }
@@ -84,7 +87,7 @@ export class MinionAISystem {
       if (!waypoint || !this.runtime.moveMinion(minion, waypoint, minionSpeed(minion.stats) * dt)) intent.stuckFor += dt;
       else if (Math.hypot(minion.position.x - intent.lastX, minion.position.z - intent.lastZ) > .1) intent.stuckFor = 0;
       intent.lastX = minion.position.x; intent.lastZ = minion.position.z;
-      if (intent.stuckFor > 1.5) { intent.seekAfter = 0; intent.stuckFor = 0; }
+      if (intent.stuckFor > 1.5) { intent.seekAfter = 0; intent.stuckFor = 0; intent.forceReroute = true; }
     }
     return attacks;
   }
