@@ -66,7 +66,7 @@ export class MinionAISystem {
       const targetLost = !currentTarget?.alive;
       const invalid = targetLost || routeKey !== intent.routeKey || intent.seekAfter <= this.elapsed;
       if (invalid) {
-        const candidates = threats.length ? threats : this.runtime.spawns.filter((spawn) => spawn.alive);
+        const candidates = this.candidateTargets(minion, threats);
         const route = candidates.length ? this.runtime.navigation.nearestRoute(minion.areaId, minion.position,
           candidates.map((spawn) => ({ id: spawn.id, areaId: spawn.definition.areaId, position: spawn.position })), this.state.unlockedAreas) : null;
         if (intent.forceReroute || targetLost || routeKey !== intent.routeKey || route?.targetId !== intent.targetId) {
@@ -90,6 +90,15 @@ export class MinionAISystem {
       if (intent.stuckFor > 1.5) { intent.seekAfter = 0; intent.stuckFor = 0; intent.forceReroute = true; }
     }
     return attacks;
+  }
+
+  private candidateTargets(minion: SavedMinion, threats: RuntimeSpawn[]): RuntimeSpawn[] {
+    if (threats.length) return threats;
+    const currentArea = this.runtime.spawns.filter((spawn) => spawn.alive && spawn.definition.areaId === minion.areaId);
+    if (currentArea.length) return currentArea;
+    const nextAreaId = minion.areaId + 1;
+    if (!this.state.unlockedAreas.includes(nextAreaId)) return [];
+    return this.runtime.spawns.filter((spawn) => spawn.alive && spawn.definition.areaId === nextAreaId);
   }
 
   private canAdvanceWaypoint(minion: SavedMinion, intent: Intent): boolean {

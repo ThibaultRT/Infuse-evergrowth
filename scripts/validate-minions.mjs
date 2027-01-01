@@ -268,6 +268,33 @@ try {
     assert.equal(travelSession.runtime.spawnById.get(remoteCrystal.id).alive, false, 'AI should clear the remote crystal');
     assert.equal(travelSession.runtime.currentAreaId, 1);
 
+    const sequentialState = fresh();
+    sequentialState.unlockedAreas = config.AREAS.map((area) => area.id);
+    sequentialState.minions.unlockedSlots[1] = true;
+    const sequentialMinion = minions.createMinion('minion-1', 1, () => 0);
+    sequentialMinion.position = { x: 7.2, z: 34 };
+    sequentialState.minions.roster.push(sequentialMinion);
+    const sequentialTargets = ['area1-uncommon-02', 'area2-common-01', 'area3-common-01', 'area4-crystal-04'];
+    const sequentialLiving = new Set(sequentialTargets);
+    for (const spawn of config.SPAWNS) if (!sequentialLiving.has(spawn.id)) sequentialState.spawns[spawn.id].respawnAt = now.getTime() + 60000;
+    const sequentialSession = new GameSession(sequentialState, new GameEvents(), () => {}, clock, () => 0);
+    for (const [index, targetId] of sequentialTargets.entries()) {
+      const areaId = index + 1;
+      sequentialMinion.areaId = areaId;
+      if (areaId > 1) {
+        const area = config.AREAS.find((entry) => entry.id === areaId);
+        sequentialMinion.position = { x: area.originX, z: area.originZ };
+      }
+      sequentialSession.minionAI.update(.05);
+      assert.equal(sequentialSession.minionAI.targetId(sequentialMinion.id), targetId, `Area ${areaId} must be cleared before another area`);
+      sequentialSession.runtime.spawnById.get(targetId).alive = false;
+      sequentialSession.minionAI.afterKill(sequentialMinion);
+      if (areaId < sequentialTargets.length) {
+        sequentialSession.minionAI.update(.05);
+        assert.equal(sequentialSession.minionAI.targetId(sequentialMinion.id), sequentialTargets[index + 1], `Area ${areaId} must advance only to Area ${areaId + 1}`);
+      }
+    }
+
     // A distant, high-HP crystal keeps taking damage while the minion regenerates.
     // Neither change emits a damage-to-minion or kill event for the management panel.
     const distantState = fresh();
