@@ -23,6 +23,8 @@ try {
     vite.ssrLoadModule('/src/rendering/environment/LayoutVisualProvider.ts'), vite.ssrLoadModule('/src/rendering/DevPerformanceStats.ts'),
   ]);
   const { WorldBuilder, nextFrame } = await vite.ssrLoadModule('/src/rendering/environment/WorldBuilder.ts');
+  const { AtmosphereTransition } = await vite.ssrLoadModule('/src/rendering/AtmosphereTransition.ts');
+  const { atmosphereForArea } = await vite.ssrLoadModule('/src/rendering/Atmosphere.ts');
   const { VISUAL_STREAMING } = await vite.ssrLoadModule('/src/config.ts');
   const { WorldUiManager } = await vite.ssrLoadModule('/src/rendering/WorldUiManager.ts');
   const { RespawnIndicators } = await vite.ssrLoadModule('/src/rendering/presenters/RespawnIndicators.ts');
@@ -267,6 +269,28 @@ try {
     library.dispose(); assert.equal(b.disposed, 1);
   });
 
+  await check('Asset cache reports retained bytes and reactivations after eviction', async () => {
+    const library = new WorldAssetLibrary(resolver, 0);
+    let requests = 0;
+    library.modelLoader.loadAsync = async () => { requests++; return { scene: model().scene }; };
+    const first = library.retain(['test']);
+    await library.preload(['test']);
+    assert.ok(library.snapshot.retainedBytes > 0);
+    assert.equal(library.snapshot.unusedBytes, 0);
+    assert.equal(library.snapshot.reactivations, 0);
+    first();
+    assert.equal(library.snapshot.evictions, 1);
+    assert.equal(library.snapshot.retainedBytes, 0);
+    const second = library.retain(['test']);
+    await library.preload(['test']);
+    assert.equal(requests, 2);
+    assert.equal(library.snapshot.reactivations, 1);
+    assert.ok(library.snapshot.retainedBytes > 0);
+    second();
+    assert.equal(library.snapshot.evictions, 2);
+    library.dispose();
+  });
+
   await check('Late loads release resources after their owner disappears', async () => {
     const library = new WorldAssetLibrary(resolver, 0), source = model(); let finish;
     library.modelLoader.loadAsync = () => new Promise((resolve) => { finish = resolve; });
@@ -276,14 +300,31 @@ try {
     library.dispose();
   });
 
-  await check('Dev performance stats retain build counts, worst frames and enemy frame maxima', () => {
+  await check('Area 4 ambient fill is brighter and preserves atmosphere transitions', () => {
+    let applied;
+    const transition = new AtmosphereTransition(4, (atmosphere) => { applied = { ...atmosphere }; });
+    assert.equal(applied.hemisphereIntensity, 1.35);
+    assert.equal(applied.fogColor, 0x1c1518);
+    transition.setArea(1);
+    transition.update(3.5);
+    assert.equal(applied.hemisphereIntensity, atmosphereForArea(1).hemisphereIntensity);
+    assert.equal(applied.fogColor, atmosphereForArea(1).fogColor);
+  });
+
+  await check('Dev performance stats separate latest and session worst frames and retain batch timings', () => {
     const stats = new DevPerformanceStats();
-    stats.recordBuild({ chunkId: 'area:1', kind: 'area', phases: { terrain: 4 }, totalMs: 10, worstFrameMs: 7, worstFramePhase: 'terrain' }, 100);
-    stats.recordBuild({ chunkId: 'area:1', kind: 'area', phases: { terrain: 3 }, totalMs: 8, worstFrameMs: 3, worstFramePhase: 'props' }, 200);
+    stats.recordBuild({ chunkId: 'area:1', kind: 'area', phases: { terrain: 4 }, totalMs: 10, worstFrameMs: 7, worstFramePhase: 'terrain', batches: [] }, 100);
+    stats.recordBuild({ chunkId: 'area:1', kind: 'area', phases: { terrain: 3 }, totalMs: 8, worstFrameMs: 3, worstFramePhase: 'props', batches: [
+      { phase: 'props', index: 0, count: 40, firstPlacement: 'A04_Prop', durationMs: 3 },
+    ] }, 200);
     assert.equal(stats.buildSnapshot[0].count, 2);
     assert.equal(stats.buildSnapshot[0].phases.terrain, 3);
-    assert.equal(stats.buildSnapshot[0].worstFrameMs, 7);
-    assert.equal(stats.buildSnapshot[0].worstFramePhase, 'terrain');
+    assert.equal(stats.buildSnapshot[0].worstFrameMs, 3);
+    assert.equal(stats.buildSnapshot[0].worstFramePhase, 'props');
+    assert.equal(stats.buildSnapshot[0].sessionWorstFrameMs, 7);
+    assert.equal(stats.buildSnapshot[0].sessionWorstFramePhase, 'terrain');
+    assert.equal(stats.buildSnapshot[0].batches[0].firstPlacement, 'A04_Prop');
+    assert.equal(stats.buildSnapshot[0].batches[0].durationMs, 3);
     stats.recordEnemyActivation('proximity', 3);
     stats.recordEnemyActivation('on-demand', 2);
     stats.recordEnemyDeactivation(1);
@@ -336,13 +377,20 @@ try {
         await Promise.resolve(); active--;
         return new THREE.Object3D();
       };
-      const sink = new THREE.Group();
+      const sink = new THREE.Group(), batches = [];
       const placements = Array.from({ length: 85 }, (_, index) => ({ name: `placement-${index}` }));
-      const worstFrame = await builder.buildPlacementsBudgeted({}, placements, 'runtime', 8, 40, undefined, sink);
+      const worstFrame = await builder.buildPlacementsBudgeted({}, placements, 'runtime', 8, 40, undefined, sink, 'props', batches);
       assert.equal(maxActive, 40);
       assert.equal(frames, 1);
       assert.equal(sink.children.length, 85);
       near(worstFrame, 10);
+      assert.deepEqual(batches.map((batch) => batch.count), [40, 40, 5]);
+      assert.deepEqual(batches.map((batch) => batch.index), [0, 1, 2]);
+      near(batches[0].durationMs, 5);
+      near(batches[1].durationMs, 5);
+      near(batches[2].durationMs, .625);
+      assert.equal(batches[0].firstPlacement, 'placement-0');
+      assert.equal(batches[2].firstPlacement, 'placement-80');
     } finally {
       if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument); else delete globalThis.document;
       if (originalFrame) Object.defineProperty(globalThis, 'requestAnimationFrame', originalFrame); else delete globalThis.requestAnimationFrame;

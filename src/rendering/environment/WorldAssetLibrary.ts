@@ -33,6 +33,8 @@ export class WorldAssetLibrary {
   private readonly users = new Map<WorldAssetKey, number>();
   private serial = 0;
   private evictions = 0;
+  private reactivations = 0;
+  private readonly evictedKeys = new Set<WorldAssetKey>();
   private disposed = false;
 
   constructor(private readonly resolver: WorldAssetResolver, private readonly budgetBytes = WORLD_ASSET_CACHE_BYTES) {}
@@ -54,11 +56,13 @@ export class WorldAssetLibrary {
     };
   }
 
-  get snapshot(): { estimatedBytes: number; unusedBytes: number; budgetBytes: number; entries: number; users: number; evictions: number } {
+  get snapshot(): { estimatedBytes: number; retainedBytes: number; unusedBytes: number; budgetBytes: number; entries: number; users: number; evictions: number; reactivations: number } {
     const entries = [...this.models, ...this.textures];
-    return { estimatedBytes: entries.reduce((total, [, entry]) => total + entry.bytes, 0),
-      unusedBytes: entries.reduce((total, [key, entry]) => total + (this.users.has(key) ? 0 : entry.bytes), 0),
-      budgetBytes: this.budgetBytes, entries: entries.length, users: [...this.users.values()].reduce((total, count) => total + count, 0), evictions: this.evictions };
+    const estimatedBytes = entries.reduce((total, [, entry]) => total + entry.bytes, 0);
+    const unusedBytes = entries.reduce((total, [key, entry]) => total + (this.users.has(key) ? 0 : entry.bytes), 0);
+    return { estimatedBytes, retainedBytes: estimatedBytes - unusedBytes, unusedBytes,
+      budgetBytes: this.budgetBytes, entries: entries.length, users: [...this.users.values()].reduce((total, count) => total + count, 0),
+      evictions: this.evictions, reactivations: this.reactivations };
   }
 
   trim(): void {
@@ -66,6 +70,7 @@ export class WorldAssetLibrary {
     for (const [key, entry] of [...this.models, ...this.textures].sort((a, b) => a[1].used - b[1].used)) {
       if (bytes <= this.budgetBytes) break;
       if (this.users.has(key) || !entry.resources) continue;
+      this.evictedKeys.add(key);
       this.models.delete(key); this.textures.delete(key);
       disposeAssetResources(entry.resources);
       this.evictions += 1;
@@ -76,7 +81,7 @@ export class WorldAssetLibrary {
   dispose(): void {
     this.disposed = true;
     for (const [, entry] of [...this.models, ...this.textures]) if (entry.resources) disposeAssetResources(entry.resources);
-    this.models.clear(); this.textures.clear(); this.users.clear();
+    this.models.clear(); this.textures.clear(); this.users.clear(); this.evictedKeys.clear();
   }
 
   async preload(keys: readonly WorldAssetKey[]): Promise<void> {
@@ -129,6 +134,7 @@ export class WorldAssetLibrary {
     if (this.disposed) return Promise.reject(new Error('World asset library is disposed.'));
     const definition = this.resolver.resolve(key);
     if (definition.kind !== 'texture') return Promise.reject(new Error(`${key} is not a texture.`));
+    if (this.evictedKeys.delete(key)) this.reactivations += 1;
     const entry: Entry<THREE.Texture> = { request: this.textureLoader.loadAsync(definition.url), bytes: 0, used: ++this.serial };
     entry.request = entry.request.then((texture) => {
       const resources = assetResources(undefined, texture);
@@ -147,6 +153,7 @@ export class WorldAssetLibrary {
     if (this.disposed) return Promise.reject(new Error('World asset library is disposed.'));
     const definition = this.resolver.resolve(key);
     if (definition.kind !== 'model') return Promise.reject(new Error(`${key} is not a model.`));
+    if (this.evictedKeys.delete(key)) this.reactivations += 1;
     const entry: Entry<LoadedModel> = { request: this.modelLoader.loadAsync(definition.url).then((gltf) => ({ scene: gltf.scene, definition })), bytes: 0, used: ++this.serial };
     entry.request = entry.request.then((model) => {
       const resources = assetResources(model.scene);
