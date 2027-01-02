@@ -1,3 +1,6 @@
+import { DEV_STATS_ENABLED } from '../devStats';
+import { performanceRecorderControlsMarkup } from './PerformanceRecorderControls';
+
 const app = document.querySelector<HTMLDivElement>('#app');
 if (!app) throw new Error('Missing #app');
 
@@ -123,6 +126,7 @@ app.innerHTML = `
           <label><input type="radio" name="frame-rate" value="30"> <span><strong>Battery saver</strong><small>Target 30 FPS</small></span></label>
         </fieldset>
         <label id="renderer-stats-option" class="settings-stats"><input id="renderer-stats-toggle" type="checkbox"> Show renderer statistics</label>
+        ${DEV_STATS_ENABLED ? performanceRecorderControlsMarkup(true) : ''}
         ${import.meta.env.DEV ? '<label class="settings-stats"><input id="minion-anti-idle-toggle" type="checkbox"> Pause minions after 5 minutes without input (debug)</label>' : ''}
         <p class="settings-help">Changes apply immediately and are kept on this device.</p>
         <div class="settings-danger">
@@ -162,6 +166,10 @@ export const ui = {
   inventorySlotPicker: (): HTMLElement | null => document.querySelector<HTMLElement>('[data-slot-picker]'),
   settingsClose: q<HTMLButtonElement>('#settings-close'), rendererStatsOption: q<HTMLLabelElement>('#renderer-stats-option'),
   rendererStatsToggle: q<HTMLInputElement>('#renderer-stats-toggle'), rendererStats: q<HTMLOutputElement>('#renderer-stats'),
+  performanceRecorderControls: DEV_STATS_ENABLED ? document.querySelector<HTMLElement>('#performance-recorder-controls') : null,
+  performanceLogStart: DEV_STATS_ENABLED ? document.querySelector<HTMLButtonElement>('#performance-log-start') : null,
+  performanceLogExport: DEV_STATS_ENABLED ? document.querySelector<HTMLButtonElement>('#performance-log-export') : null,
+  performanceLogStatus: DEV_STATS_ENABLED ? document.querySelector<HTMLOutputElement>('#performance-log-status') : null,
   minionAntiIdleToggle: document.querySelector<HTMLInputElement>('#minion-anti-idle-toggle'),
   resetAttributesButton: q<HTMLButtonElement>('#reset-attributes-button'),
   resetHeroButton: q<HTMLButtonElement>('#reset-hero-button'),

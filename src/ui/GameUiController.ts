@@ -4,11 +4,13 @@ import { disposeNotifications } from './Notifications';
 import type { EquipmentSlotId } from '../types';
 import type { GameSession } from '../game/GameSession';
 import type { RenderingQualitySettings } from '../rendering/RenderingQuality';
+import type { PerformanceRecorder } from '../rendering/PerformanceRecorder';
+import { mountPerformanceRecorderControls } from './PerformanceRecorderControls';
 import { confirmReset, renderInventory, renderItemDetail, renderMinions, renderProgressionHud, renderSoulCatcher, renderStats, showToast, ui, updateMinionCountdown } from '../ui';
 
 /** HTML interaction only. Panels never change the simulation or render loop. */
 export function mountGameUi(session: GameSession, quality: { current: () => RenderingQualitySettings; apply: (next: RenderingQualitySettings) => void },
-  idle: { enabled: () => boolean; setEnabled: (enabled: boolean) => void }, updateHud: () => void): () => void {
+  idle: { enabled: () => boolean; setEnabled: (enabled: boolean) => void }, updateHud: () => void, performanceRecorder?: PerformanceRecorder): () => void {
   const lifetime = new Lifetime();
   const { commands, events } = session;
   const readSnapshot = (): ReturnType<GameSession['progressionSnapshot']> => session.progressionSnapshot();
@@ -43,6 +45,7 @@ export function mountGameUi(session: GameSession, quality: { current: () => Rend
     ui.rendererStatsToggle.checked = quality.current().showStats;
     if (ui.minionAntiIdleToggle) ui.minionAntiIdleToggle.checked = idle.enabled();
     ui.rendererStatsOption.hidden = !DEV_STATS_ENABLED;
+    if (ui.performanceRecorderControls) ui.performanceRecorderControls.hidden = !DEV_STATS_ENABLED;
     ui.rendererStats.classList.toggle('visible', DEV_STATS_ENABLED && quality.current().showStats);
   }
   function setSettingsPanel(open: boolean): void {
@@ -237,12 +240,19 @@ export function mountGameUi(session: GameSession, quality: { current: () => Rend
   };
   for (const event of ['statGained', 'equipmentEquipped', 'equipmentUnequipped', 'weaponAscended', 'heroProgressReset', 'equipmentDropped', 'soulDropped', 'soulNodePurchased', 'soulCatcherReset', 'soulCatcherXpGained', 'soulCatcherLayerUnlocked', 'soulCatcherUnlocked', 'gateUnlocked', 'bossDefeated', 'minionSlotUnlocked', 'minionSummoned', 'minionDamaged', 'minionDefeated', 'minionRespawned', 'minionEquipmentChanged', 'minionProgressed', 'minionInfused'] as const) lifetime.add(events.on(event, refreshProgression));
   lifetime.add(events.on('minionVitalsChanged', () => { if (ui.minionPanel.classList.contains('visible')) refreshProgression(); }));
+  const unmountPerformanceRecorder = DEV_STATS_ENABLED ? mountPerformanceRecorderControls({
+    container: ui.performanceRecorderControls,
+    start: ui.performanceLogStart,
+    export: ui.performanceLogExport,
+    status: ui.performanceLogStatus,
+  }, performanceRecorder, { enabled: true, confirm: confirmReset, notify: showToast }) : () => {};
   renderQualityControls();
   const initialHudSnapshot = readHudSnapshot();
   renderProgressionHud(initialHudSnapshot);
   if (ui.debugUnlockMinions) ui.debugUnlockMinions.hidden = initialHudSnapshot.hasUnlockedMinionSlots;
   return () => {
     lifetime.dispose();
+    unmountPerformanceRecorder();
     if (minionCountdownTimer !== null) window.clearInterval(minionCountdownTimer);
     for (const pointerId of treePointers.keys()) if (ui.soulTreeViewport.hasPointerCapture(pointerId)) ui.soulTreeViewport.releasePointerCapture(pointerId);
     treePointers.clear();

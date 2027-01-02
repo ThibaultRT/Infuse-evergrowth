@@ -1,7 +1,7 @@
 {
   "name": "infuse-evergrowth",
   "private": true,
-  "version": "0.94.1",
+  "version": "0.95.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -19,7 +19,7 @@
     "authoring:world:validate": "node scripts/world-authoring/validate-layout.mjs",
     "authoring:world:smoke-runtime": "node scripts/world-authoring/smoke-runtime.mjs",
     "authoring:viewer": "vite --config tools/world-authoring-viewer/vite.config.ts",
-    "validate:regressions": "node scripts/validate-code-review.mjs && node scripts/validate-review-fixes.mjs",
+    "validate:regressions": "node scripts/validate-code-review.mjs && node scripts/validate-review-fixes.mjs && node scripts/validate-performance-recorder.mjs",
     "validate:minions": "node scripts/validate-minions.mjs && node scripts/world-assets/validate-minions.mjs",
     "check": "npm run build && npm run validate:regressions && npm run validate:minions && npm run validate:release"
   },

@@ -36,6 +36,8 @@ import { AtmosphereTransition } from '../rendering/AtmosphereTransition';
 import type { AreaAtmosphere } from '../rendering/Atmosphere';
 import { DEV_STATS_ENABLED } from '../devStats';
 import { DevPerformanceStats } from '../rendering/DevPerformanceStats';
+import { PerformanceRecorder } from '../rendering/PerformanceRecorder';
+import packageInfo from '../../package.json';
 
 export class Game {
   private started = false;
@@ -87,6 +89,20 @@ export class Game {
     events.on('soulCatcherLayerUnlocked', ({ layer }) => showToast(`Soul Catcher Layer ${layer} unlocked!`));
     let renderingQuality = loadRenderingQuality();
     const devStats = DEV_STATS_ENABLED ? new DevPerformanceStats() : undefined;
+    const worldAssetLibrary = new WorldAssetLibrary(new ProductionWorldAssetResolver());
+    let currentAreaId = gameplay.currentAreaId;
+    const performanceRecorder = DEV_STATS_ENABLED ? new PerformanceRecorder({
+      build: { version: packageInfo.version, mode: import.meta.env.MODE },
+      device: () => ({
+        userAgent: navigator.userAgent,
+        viewport: { width: window.visualViewport?.width ?? innerWidth, height: window.visualViewport?.height ?? innerHeight },
+        devicePixelRatio,
+      }),
+      settings: () => renderingQuality,
+      areaId: () => currentAreaId,
+      cache: () => worldAssetLibrary.snapshot,
+      hidden: () => document.hidden,
+    }) : undefined;
     renderer.setPixelRatio(effectivePixelRatio(renderingQuality));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     ui.canvasHost.append(renderer.domElement);
@@ -111,7 +127,6 @@ export class Game {
     const postStack = new PostStack(renderer, scene, camera);
     postStack.setQuality(renderingQuality.renderScale);
 
-    let currentAreaId = gameplay.currentAreaId;
     const heroView = new HeroView();
     heroView.syncEquipment(save.inventory);
     const hero = heroView.root;
@@ -153,9 +168,8 @@ export class Game {
 
     const gateEntities = WORLD_CONNECTIONS.map((gate) => new GatePresentation(gate, save.unlockedAreas));
 
-    const worldAssetLibrary = new WorldAssetLibrary(new ProductionWorldAssetResolver());
     const worldMaterials = createWorldMaterials(worldAssetLibrary).then((materials) => { applyWorldMaterialQuality(materials, renderingQuality.renderScale); return materials; });
-    const worldBuilder = worldMaterials.then((materials) => new WorldBuilder(worldAssetLibrary, materials, devStats));
+    const worldBuilder = worldMaterials.then((materials) => new WorldBuilder(worldAssetLibrary, materials, devStats, performanceRecorder));
     const visualProviders: VisualChunkProvider[] = WORLD_LAYOUTS.map((layout) => {
       const gate = layout.kind === 'transition' ? gateEntities.find((candidate) => candidate.def.id === layout.connectionId) : undefined;
       return createLayoutVisualProvider(layout, worldBuilder, {
@@ -166,7 +180,8 @@ export class Game {
     const visualStreaming = new WorldVisualStreamingManager(
       scene, AREAS, WORLD_CONNECTIONS, visualProviders, VISUAL_STREAMING,
       (root) => environmentOcclusion.register(root),
-      (root) => environmentOcclusion.unregister(root)
+      (root) => environmentOcclusion.unregister(root),
+      performanceRecorder
     );
     visualStreaming.update(currentAreaId, gameplay.hero.position);
     const minionPresentation = new MinionPresentation(scene, ui.minionPitButton, worldUi, (areaId) => visualStreaming.areaIsMounted(areaId));
@@ -185,6 +200,7 @@ export class Game {
 
     function applyRenderingQuality(next: RenderingQualitySettings): void {
       renderingQuality = next;
+      performanceRecorder?.recordQualityChange(next.renderScale, next.frameRateLimit, next.showStats);
       saveRenderingQuality(next);
       postStack.setQuality(next.renderScale);
       void worldMaterials.then((materials) => applyWorldMaterialQuality(materials, renderingQuality.renderScale));
@@ -195,10 +211,12 @@ export class Game {
       }
     }
     const unmountUi = mountGameUi(session, { current: () => renderingQuality, apply: applyRenderingQuality },
-      { enabled: () => minionIdle.enabled, setEnabled: (enabled) => minionIdle.setEnabled(enabled) }, updateHud);
+      { enabled: () => minionIdle.enabled, setEnabled: (enabled) => minionIdle.setEnabled(enabled) }, updateHud, performanceRecorder);
 
     function completeContinuousAreaEntry(targetAreaId: number): void {
+      const previousAreaId = currentAreaId;
       currentAreaId = targetAreaId;
+      performanceRecorder?.recordAreaChange(targetAreaId, previousAreaId);
       renderEnemyAffinities(areaById(targetAreaId));
       syncAreaVisibility();
       showToast(areaById(targetAreaId).name);
@@ -256,6 +274,7 @@ export class Game {
     let hiddenAt: number | null = document.hidden ? performance.now() : null;
     lifetime.listen(document, 'visibilitychange', () => {
       const now = performance.now();
+      performanceRecorder?.recordVisibility(document.hidden, now);
       stepper.reset(); previous = now; lastRenderedAt = now;
       if (document.hidden) { hiddenAt = now; session.flushSave(); }
       else {
@@ -275,14 +294,15 @@ export class Game {
       lifetime.frame(frame);
       const elapsedSeconds = Math.max(0, (now - previous) / 1000);
       previous = now;
-      if (document.hidden) return;
+      if (document.hidden) { performanceRecorder?.recordHiddenAnimationFrame(now); return; }
+      performanceRecorder?.beginAnimationFrame(now);
       devStats?.beginEnemyFrame();
       const movement = input.movement;
       const minionsPaused = minionIdle.paused(now, movement);
       const skipped = stepper.advance(elapsedSeconds, (step) => session.update(step, movement, step, minionsPaused));
       if (skipped > 0) session.resumeWallClock(skipped);
       const minimumFrameMs = 1000 / renderingQuality.frameRateLimit;
-      if (now - lastRenderedAt < minimumFrameMs - 1) return;
+      if (now - lastRenderedAt < minimumFrameMs - 1) { performanceRecorder?.skipAnimationFrame('frame-limiter'); return; }
       const dt = Math.min((now - lastRenderedAt) / 1000, .25);
       lastRenderedAt = now;
       combatPresentation.update(dt);
@@ -302,7 +322,8 @@ export class Game {
         skyDome.follow(camera.position);
         updateSunFollow();
         postStack.render(dt);
-      }
+        performanceRecorder?.completeRenderedAnimationFrame(renderer.info.render.calls, renderer.info.render.triangles);
+      } else performanceRecorder?.skipAnimationFrame('context-unavailable');
       if (devStats && renderingQuality.showStats) {
         statsFrames += 1;
         const elapsed = now - statsStartedAt;
@@ -339,6 +360,7 @@ export class Game {
       session.flushSave();
       lifetime.dispose(); unmountUi(); hud.dispose(); bossPresentation.dispose(); respawnIndicators.dispose();
       combatPresentation.dispose(); session.dispose(); events.clear(); input.dispose(); minionIdle.dispose();
+      performanceRecorder?.dispose();
       visualStreaming.dispose(); entities.forEach((entity) => entity.dispose());
       minionPresentation.dispose(); heroView.dispose(); effects.dispose(); worldUi.dispose();
       void worldMaterials.then((materials) => { disposeWorldMaterials(materials); worldAssetLibrary.dispose(); });

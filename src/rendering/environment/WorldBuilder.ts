@@ -15,6 +15,7 @@ import type { WorldAssetKey } from '../../data/world/WorldAssetKeys';
 import { batchWorldDressing } from './WorldDressingInstances';
 import { fitHighwoodBankMaterial } from './HighwoodTerrainView';
 import type { DevPerformanceStats, WorldBuildBatchTiming, WorldBuildPhase, WorldBuildPlacementPhase, WorldBuildTiming } from '../DevPerformanceStats';
+import type { PerformanceRecorder } from '../PerformanceRecorder';
 import { VISUAL_STREAMING } from '../../config';
 
 export type WorldBuildMode = 'runtime' | 'inspection';
@@ -91,6 +92,7 @@ export class WorldBuilder {
     private readonly assets: WorldAssetLibrary,
     private readonly materials: WorldMaterialSet,
     private readonly devStats?: DevPerformanceStats,
+    private readonly performanceRecorder?: PerformanceRecorder,
   ) {}
 
   private assetKeys(layout: AnyWorldLayout): WorldAssetKey[] {
@@ -108,27 +110,31 @@ export class WorldBuilder {
   async build(layout: AnyWorldLayout, mode: WorldBuildMode = 'runtime', options: WorldBuildOptions = {}): Promise<WorldChunkView> {
     const { signal } = options;
     throwIfBuildCancelled(signal);
+    const collectTimings = Boolean(this.devStats || this.performanceRecorder?.recording);
     const view = new WorldChunkView(layout, this.retain(layout));
     const phases: WorldBuildTiming['phases'] = {};
     const batchTimings: WorldBuildBatchTiming[] = [];
-    const totalStartedAt = this.devStats ? performance.now() : 0;
+    const totalStartedAt = collectTimings ? performance.now() : 0;
     const frameBudgetMs = Math.max(0, options.frameBudgetMs ?? VISUAL_STREAMING.buildFrameBudgetMs);
     const batchCap = Math.max(1, Math.floor(options.batchCap ?? VISUAL_STREAMING.buildBatchCap));
+    let activePhase: WorldBuildPhase | 'setup' = 'setup';
     let worstFrameMs = 0;
     let worstFramePhase: WorldBuildPhase | null = null;
+    this.performanceRecorder?.recordBuildStart(layout.id, layout.kind);
     const recordFrame = (phase: WorldBuildPhase, elapsedMs: number): void => {
       if (elapsedMs <= worstFrameMs) return;
       worstFrameMs = elapsedMs;
       worstFramePhase = phase;
     };
     const measure = async <T>(phase: WorldBuildPhase, action: () => T | Promise<T>, frameWork = false): Promise<T> => {
-      const startedAt = this.devStats ? performance.now() : 0;
+      activePhase = phase;
+      const startedAt = collectTimings ? performance.now() : 0;
       try {
         const result = await action();
         throwIfBuildCancelled(signal);
         return result;
       } finally {
-        if (this.devStats) {
+        if (collectTimings) {
           const elapsedMs = performance.now() - startedAt;
           phases[phase] = elapsedMs;
           if (frameWork) recordFrame(phase, elapsedMs);
@@ -172,9 +178,9 @@ export class WorldBuilder {
       landmarks.name = `${layout.id.replace(':', '_')}_Props`;
       view.root.add(landmarks);
       const propsWorstFrame = await measure('props', () => this.buildPlacementsBudgeted(
-        layout, layout.props, mode, frameBudgetMs, batchCap, signal, landmarks, 'props', this.devStats ? batchTimings : undefined,
+        layout, layout.props, mode, frameBudgetMs, batchCap, signal, landmarks, 'props', collectTimings ? batchTimings : undefined,
       ));
-      if (this.devStats) recordFrame('props', propsWorstFrame);
+      if (collectTimings) recordFrame('props', propsWorstFrame);
       throwIfBuildCancelled(signal);
       await nextFrame();
       throwIfBuildCancelled(signal);
@@ -184,9 +190,9 @@ export class WorldBuilder {
       view.root.add(scatter);
       const scattersWorstFrame = await measure('scatters', () => this.buildPlacementsBudgeted(
         layout, layout.scatters.flatMap(expandWorldScatter), mode, frameBudgetMs, batchCap, signal, scatter,
-        'scatters', this.devStats ? batchTimings : undefined,
+        'scatters', collectTimings ? batchTimings : undefined,
       ));
-      if (this.devStats) recordFrame('scatters', scattersWorstFrame);
+      if (collectTimings) recordFrame('scatters', scattersWorstFrame);
       throwIfBuildCancelled(signal);
       await nextFrame();
       throwIfBuildCancelled(signal);
@@ -210,14 +216,29 @@ export class WorldBuilder {
         }
       }, true);
       throwIfBuildCancelled(signal);
-      if (this.devStats) {
+      if (collectTimings) {
         const completedAt = performance.now();
-        this.devStats.recordBuild({
+        const sample = {
           chunkId: layout.id, kind: layout.kind, phases, totalMs: completedAt - totalStartedAt, worstFrameMs, worstFramePhase, batches: batchTimings,
-        }, completedAt);
+        };
+        const recorded = this.devStats?.recordBuild(sample, completedAt) ?? {
+          ...sample, count: 1, completedAt, sessionWorstFrameMs: sample.worstFrameMs, sessionWorstFramePhase: sample.worstFramePhase,
+        };
+        this.performanceRecorder?.recordBuildComplete(recorded);
       }
       return view;
-    } catch (error) { view.dispose(); throw error; }
+    } catch (error) {
+      const cancelled = signal?.aborted === true || (error instanceof Error && error.name === 'AbortError');
+      try { view.dispose(); }
+      catch (disposalError) {
+        if (cancelled) this.performanceRecorder?.recordBuildCancellation(layout.id, activePhase, error, 'failed');
+        else this.performanceRecorder?.recordBuildFailure(layout.id, activePhase, error, 'failed');
+        throw disposalError;
+      }
+      if (cancelled) this.performanceRecorder?.recordBuildCancellation(layout.id, activePhase, error, 'disposed');
+      else this.performanceRecorder?.recordBuildFailure(layout.id, activePhase, error, 'disposed');
+      throw error;
+    }
   }
 
   private async buildPlacementsBudgeted(
