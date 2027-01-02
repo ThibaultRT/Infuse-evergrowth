@@ -980,3 +980,36 @@ renderer-neutral data/domain modules.
 - No unbounded pre-warming of all 131 enemy views and no global 5 Hz enemy-sync
   throttle in the current plan.
 - No delaying on-demand combat presentation to satisfy a proximity budget.
+
+---
+
+## Dev Performance Recorder
+
+The stats/development build includes a local-only recorder in Settings, independent of
+whether the renderer-statistics overlay is visible. Production builds omit the controls
+and do not construct a recorder. Recordings start stopped after every reload and are
+never written to save data or browser storage.
+
+The frame buffer holds 18,000 animation callbacks (about five minutes at 60 Hz), with
+2,048 event and 512 cache-sample caps. Reaching the frame cap stops recording cleanly
+and enables export. Event/cache overflow drops the oldest entry and reports a dropped
+count. Starting over an unsaved recording requires confirmation.
+
+Export summaries use these exact calculations:
+
+- **Average FPS** = rendered frames / visible elapsed seconds. Hidden intervals are
+  excluded, and no frame samples are allocated while the document is hidden.
+- **Rendered frame intervals** are deltas between rendered animation-frame timestamps.
+  The first rendered frame after start or foreground recovery has no interval, so a
+  hidden interval cannot inflate p95 or maximum frame time.
+- **p95** uses the nearest-rank method: sort intervals ascending, compute
+  `rank = ceil(0.95 × intervalCount)`, and select the 1-based rank. Maximum is the
+  largest interval. Animation-frame cadence percentiles use the same method over RAF
+  deltas. Summaries are calculated on stop/export, never per frame.
+
+JSON export requires an explicit gesture and contains only build/device metadata,
+rendering settings, performance samples, lifecycle events, and cache counters. It does
+not contain saves, HP, inventory, progression, credentials, tokens, or storage contents.
+There is no automatic network transmission or remote logging. iOS file sharing is only
+an explicit user-selected export destination. Cache `reactivations` count new loader
+requests after eviction; they do not prove a network download.

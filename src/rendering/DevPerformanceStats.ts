@@ -56,19 +56,21 @@ export class DevPerformanceStats {
   private maximumActivations = 0;
   private maximumDisposals = 0;
 
-  recordBuild(sample: Omit<WorldBuildTiming, 'count' | 'completedAt' | 'sessionWorstFrameMs' | 'sessionWorstFramePhase'>, completedAt: number): void {
+  recordBuild(sample: Omit<WorldBuildTiming, 'count' | 'completedAt' | 'sessionWorstFrameMs' | 'sessionWorstFramePhase'>, completedAt: number): WorldBuildTiming {
     const count = (this.buildCounts.get(sample.chunkId) ?? 0) + 1;
     const previous = this.builds.get(sample.chunkId);
     const sampleIsSessionWorst = !previous || sample.worstFrameMs >= previous.sessionWorstFrameMs;
     const sessionWorstFrameMs = Math.max(previous?.sessionWorstFrameMs ?? 0, sample.worstFrameMs);
     const sessionWorstFramePhase = previous && !sampleIsSessionWorst ? previous.sessionWorstFramePhase : sample.worstFramePhase;
+    const recorded: WorldBuildTiming = {
+      ...sample, count, completedAt, sessionWorstFrameMs, sessionWorstFramePhase,
+      phases: { ...sample.phases }, batches: sample.batches.map((batch) => ({ ...batch })),
+    };
     this.buildCounts.set(sample.chunkId, count);
     this.builds.delete(sample.chunkId);
-    this.builds.set(sample.chunkId, {
-      ...sample, count, completedAt, sessionWorstFrameMs, sessionWorstFramePhase,
-      phases: { ...sample.phases }, batches: [...sample.batches],
-    });
+    this.builds.set(sample.chunkId, recorded);
     if (this.builds.size > 9) this.builds.delete(this.builds.keys().next().value!);
+    return { ...recorded, phases: { ...recorded.phases }, batches: recorded.batches.map((batch) => ({ ...batch })) };
   }
 
   beginEnemyFrame(): void {

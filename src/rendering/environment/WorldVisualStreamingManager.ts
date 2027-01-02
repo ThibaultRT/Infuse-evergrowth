@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { AreaDefinition, WorldConnection } from '../../types';
+import type { PerformanceRecorder } from '../PerformanceRecorder';
 
 export type VisualChunkKind = 'area' | 'transition';
 export type VisualChunkInstance = { root: THREE.Object3D; dispose?: () => void };
@@ -45,7 +46,8 @@ export class WorldVisualStreamingManager {
     providers: readonly VisualChunkProvider[],
     private readonly thresholds: StreamingThresholds,
     private readonly onMounted?: (root: THREE.Object3D) => void,
-    private readonly onUnmounted?: (root: THREE.Object3D) => void
+    private readonly onUnmounted?: (root: THREE.Object3D) => void,
+    private readonly performanceRecorder?: PerformanceRecorder
   ) {
     const expected = new Set([
       ...areas.map((area) => `area:${area.id}`),
@@ -108,15 +110,24 @@ export class WorldVisualStreamingManager {
   }
 
   private async mount(chunk: ChunkRecord, signal: AbortSignal): Promise<void> {
+    this.performanceRecorder?.recordAtomicMount(chunk.provider.id, chunk.provider.kind, 'started');
     try {
       const instance = await chunk.provider.create(signal);
-      if (signal.aborted || this.disposed || !chunk.wanted || chunk.instance) { instance.dispose?.(); return; }
+      if (signal.aborted || this.disposed || !chunk.wanted || chunk.instance) {
+        instance.dispose?.();
+        const outcome = signal.aborted || this.disposed || !chunk.wanted ? 'cancelled' : 'discarded';
+        this.performanceRecorder?.recordAtomicMount(chunk.provider.id, chunk.provider.kind, outcome, 'disposed');
+        return;
+      }
       chunk.instance = instance;
       this.scene.add(instance.root);
       this.onMounted?.(instance.root);
       this.trackMounted(chunk.provider, true);
+      this.performanceRecorder?.recordAtomicMount(chunk.provider.id, chunk.provider.kind, 'mounted');
     } catch (error) {
-      if (signal.aborted || this.disposed || !chunk.wanted) return;
+      const cancelled = signal.aborted || this.disposed || !chunk.wanted;
+      this.performanceRecorder?.recordAtomicMount(chunk.provider.id, chunk.provider.kind, cancelled ? 'cancelled' : 'failed', undefined, error);
+      if (cancelled) return;
       chunk.mountFailed = true;
       console.warn(`${chunk.provider.id} visual mount failed; gameplay remains authoritative.`, error);
     }
@@ -125,11 +136,19 @@ export class WorldVisualStreamingManager {
   private unmount(chunk: ChunkRecord): void {
     if (!chunk.instance) return;
     const { root, dispose } = chunk.instance;
-    this.onUnmounted?.(root);
-    root.removeFromParent();
-    dispose?.();
-    chunk.instance = undefined;
-    this.trackMounted(chunk.provider, false);
+    let disposalOutcome: 'disposed' | 'failed' | undefined;
+    try {
+      this.onUnmounted?.(root);
+      root.removeFromParent();
+      try { dispose?.(); disposalOutcome = 'disposed'; }
+      catch (error) { disposalOutcome = 'failed'; throw error; }
+      chunk.instance = undefined;
+      this.trackMounted(chunk.provider, false);
+    } catch (error) {
+      this.performanceRecorder?.recordAtomicUnmount(chunk.provider.id, chunk.provider.kind, 'failed', disposalOutcome, error);
+      throw error;
+    }
+    this.performanceRecorder?.recordAtomicUnmount(chunk.provider.id, chunk.provider.kind, 'unmounted', disposalOutcome);
     this.evictPrefetchIfIdle(chunk);
   }
 
