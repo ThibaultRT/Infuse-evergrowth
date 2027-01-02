@@ -58,10 +58,10 @@ try {
       recorder,
       state,
       at(value) { now = value; },
-      frame(time, rendered = true, calls = 120, triangles = 394946) {
+      frame(time, rendered = true, calls = 120, triangles = 394946, programs, geometries, textures) {
         now = time;
         recorder.beginAnimationFrame(time);
-        if (rendered) recorder.completeRenderedAnimationFrame(calls, triangles);
+        if (rendered) recorder.completeRenderedAnimationFrame(calls, triangles, programs, geometries, textures);
         else recorder.skipAnimationFrame('frame-limiter');
       },
       stop(time) { now = time; recorder.stop(); },
@@ -129,6 +129,22 @@ try {
     assert.equal(exported.summary.animationFrames, 3);
     assert.equal(exported.summary.renderedFrames, 2);
     assert.equal(exported.summary.skippedFrames, 1);
+  });
+
+  await check('Renderer program and memory counters are optional per rendered frame', () => {
+    const h = makeHarness();
+    h.recorder.start();
+    h.frame(0, true, 120, 394946, 7, 11, 13);
+    h.frame(16, false);
+    h.frame(33, true, 80, 1000, 8, 12, 14);
+    h.frame(50, true, 90, 2000);
+    h.stop(60);
+    const frames = h.recorder.createExport().frames;
+    assert.deepEqual(
+      frames.map((frame) => [frame.programs, frame.geometries, frame.textures]),
+      [[7, 11, 13], [undefined, undefined, undefined], [8, 12, 14], [undefined, undefined, undefined]],
+    );
+    assert.deepEqual(frames.map((frame) => [frame.calls, frame.triangles]), [[120, 394946], [undefined, undefined], [80, 1000], [90, 2000]]);
   });
 
   await check('Quality segments export independent settings, areas, durations, and frame summaries', () => {
@@ -511,6 +527,60 @@ try {
     assert.equal(disposedGeometries, 2);
     assert.equal(disposedMaterials, 2);
     groundMaterial.dispose();
+  });
+
+  await check('Provider prefetch starts once and completes with chunk metadata', async () => {
+    const h = makeHarness();
+    h.recorder.start();
+    let finishPrefetch;
+    const provider = {
+      id: 'area:1', kind: 'area',
+      prefetch: () => new Promise((resolve) => { finishPrefetch = resolve; }),
+      create: () => ({ root: new THREE.Group() }),
+    };
+    const streaming = new WorldVisualStreamingManager(new THREE.Scene(), [{ id: 1 }], [], [provider], { prefetchDistance: 1, mountDistance: 1, unmountDistance: 2 }, undefined, undefined, h.recorder);
+    h.at(10); streaming.update(1, { x: 0, z: 0 });
+    h.at(20); streaming.update(1, { x: 0, z: 0 });
+    assert.equal(typeof finishPrefetch, 'function');
+    h.at(30); finishPrefetch(); await new Promise(setImmediate);
+    h.at(35); streaming.update(1, { x: 0, z: 0 }); await new Promise(setImmediate);
+    streaming.dispose();
+    h.stop(40);
+    const exported = h.recorder.createExport();
+    const events = exported.events.filter((event) => event.type === 'prefetch-start' || event.type === 'prefetch-complete');
+    assert.deepEqual(events.map((event) => [event.t, event.type, event.data.chunkId, event.data.kind, event.data.outcome]), [
+      [10, 'prefetch-start', 'area:1', 'area', undefined],
+      [30, 'prefetch-complete', 'area:1', 'area', 'completed'],
+    ]);
+    assert.equal(events[1].data.errorName, undefined);
+    assert.ok(exported.cache.some((sample) => sample.reason === 'event:prefetch-complete' && sample.t === 30));
+  });
+
+  await check('Failed provider prefetch records the error and preserves the mount fallback', async () => {
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    try {
+      const h = makeHarness();
+      h.recorder.start();
+      const provider = {
+        id: 'area:1', kind: 'area',
+        prefetch: async () => { throw new Error('offline'); },
+        create: () => ({ root: new THREE.Group() }),
+      };
+      const streaming = new WorldVisualStreamingManager(new THREE.Scene(), [{ id: 1 }], [], [provider], { prefetchDistance: 1, mountDistance: 1, unmountDistance: 2 }, undefined, undefined, h.recorder);
+      h.at(5); streaming.update(1, { x: 0, z: 0 });
+      h.at(8); await new Promise(setImmediate);
+      assert.equal(streaming.areaIsMounted(1), true);
+      streaming.dispose();
+      h.stop(10);
+      const events = h.recorder.createExport().events.filter((event) => event.type === 'prefetch-start' || event.type === 'prefetch-complete');
+      assert.deepEqual(events.map((event) => [event.t, event.type, event.data.outcome, event.data.errorName]), [
+        [5, 'prefetch-start', undefined, undefined],
+        [8, 'prefetch-complete', 'failed', 'Error'],
+      ]);
+    } finally {
+      console.warn = originalWarn;
+    }
   });
 
   await check('Atomic mount and unmount outcomes are recorded', async () => {

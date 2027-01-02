@@ -20,6 +20,9 @@ export type PerformanceFrameSample = {
   skipReason?: PerformanceFrameSkipReason;
   calls?: number;
   triangles?: number;
+  programs?: number;
+  geometries?: number;
+  textures?: number;
 };
 
 export type PerformanceLogEvent = {
@@ -347,7 +350,7 @@ export class PerformanceRecorder {
     this.pushFrame(sample);
   }
 
-  completeRenderedAnimationFrame(calls?: number, triangles?: number): void {
+  completeRenderedAnimationFrame(calls?: number, triangles?: number, programs?: number, geometries?: number, textures?: number): void {
     if (!this.active || !this.pendingFrame) return;
     const sample = this.pendingFrame;
     this.pendingFrame = null;
@@ -360,6 +363,9 @@ export class PerformanceRecorder {
     this.previousRenderedAt = now;
     if (calls !== undefined) sample.calls = calls;
     if (triangles !== undefined) sample.triangles = triangles;
+    if (programs !== undefined) sample.programs = programs;
+    if (geometries !== undefined) sample.geometries = geometries;
+    if (textures !== undefined) sample.textures = textures;
     this.pushFrame(sample);
   }
 
@@ -396,6 +402,19 @@ export class PerformanceRecorder {
     if (!this.active) return;
     this.currentQualitySegment?.areaIds.add(areaId);
     this.appendEvent('area-change', { areaId, ...(previousAreaId === undefined ? {} : { previousAreaId }) });
+  }
+
+  recordPrefetchStart(chunkId: string, kind: 'area' | 'transition'): void {
+    if (!this.active) return;
+    this.appendEvent('prefetch-start', { chunkId, kind });
+  }
+
+  recordPrefetchComplete(chunkId: string, kind: 'area' | 'transition', outcome: 'completed' | 'failed', error?: unknown): void {
+    if (!this.active) return;
+    this.appendEvent('prefetch-complete', {
+      chunkId, kind, outcome,
+      ...(error === undefined ? {} : { errorName: errorName(error) }),
+    });
   }
 
   recordBuildStart(chunkId: string, kind: 'area' | 'transition'): void {
