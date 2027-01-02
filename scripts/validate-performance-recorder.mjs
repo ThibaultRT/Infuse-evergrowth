@@ -550,7 +550,7 @@ try {
     groundMaterial.dispose();
   });
 
-  await check('Warm-up targets clone composer formatting and only A03 is selected', () => {
+  await check('Warm-up targets clone composer formatting and only A01 and A03 are selected', () => {
     const source = new THREE.WebGLRenderTarget(390, 797, { type: THREE.HalfFloatType, samples: 4 });
     const target = PostStack.prototype.createWarmupTarget.call({ composer: { renderTarget1: source } });
     try {
@@ -559,7 +559,7 @@ try {
       assert.equal(target.texture.type, THREE.HalfFloatType);
       assert.equal(target.samples, 4);
       assert.equal(source.width, 390); assert.equal(source.height, 797); assert.equal(source.samples, 4);
-      assert.deepEqual(WORLD_LAYOUTS.filter(shouldWarmupWorldChunk).map((layout) => layout.id), ['area:A03']);
+      assert.deepEqual(WORLD_LAYOUTS.filter(shouldWarmupWorldChunk).map((layout) => layout.id), ['area:A01', 'area:A03']);
     } finally {
       target.dispose(); source.dispose();
     }

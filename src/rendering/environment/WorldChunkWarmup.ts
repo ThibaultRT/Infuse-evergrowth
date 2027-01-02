@@ -27,7 +27,7 @@ const targetTypeName = (type: number): string => {
 const errorName = (error: unknown): string => error instanceof Error ? error.name : 'Error';
 
 export function shouldWarmupWorldChunk(layout: AnyWorldLayout): boolean {
-  return layout.kind === 'area' && layout.areaId === 3;
+  return layout.kind === 'area' && (layout.areaId === 1 || layout.areaId === 3);
 }
 
 export class WorldChunkWarmup {
