@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { createServer } from 'vite';
 import * as THREE from 'three';
 
@@ -452,6 +453,14 @@ try {
       if (createDescriptor) Object.defineProperty(URL, 'createObjectURL', createDescriptor); else delete URL.createObjectURL;
       if (revokeDescriptor) Object.defineProperty(URL, 'revokeObjectURL', revokeDescriptor); else delete URL.revokeObjectURL;
     }
+  });
+
+  await check('Closed panels remove recorder controls from hit-testing while open buttons keep pointer events', async () => {
+    const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+    const closedPanelRule = css.match(/\.modal-panel:not\(\.visible\)\s+\.performance-recorder-controls\s*\{([^}]*)\}/);
+    assert.ok(closedPanelRule, 'Missing closed-panel recorder rule');
+    assert.match(closedPanelRule[1], /display:\s*none/);
+    assert.match(css, /\.performance-recorder-actions button\s*\{[^}]*pointer-events:\s*auto/);
   });
 
   await check('Dev-only markup and control projections cover no-data, recording, and stopped states', () => {
