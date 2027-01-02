@@ -103,9 +103,18 @@ export class WorldVisualStreamingManager {
   private prefetch(chunk: ChunkRecord): Promise<void> {
     if (chunk.prefetched) return Promise.resolve();
     if (chunk.request) return chunk.request;
+    this.performanceRecorder?.recordPrefetchStart(chunk.provider.id, chunk.provider.kind);
+    let outcome: 'completed' | 'failed' = 'completed', failure: unknown;
     chunk.request = chunk.provider.prefetch()
-      .catch((error: unknown) => console.warn(`${chunk.provider.id} visual prefetch failed; fallback remains available.`, error))
-      .then(() => { chunk.prefetched = true; chunk.request = undefined; if (this.disposed) this.evictPrefetchIfIdle(chunk); });
+      .catch((error: unknown) => {
+        outcome = 'failed'; failure = error;
+        console.warn(`${chunk.provider.id} visual prefetch failed; fallback remains available.`, error);
+      })
+      .then(() => {
+        chunk.prefetched = true; chunk.request = undefined;
+        this.performanceRecorder?.recordPrefetchComplete(chunk.provider.id, chunk.provider.kind, outcome, failure);
+        if (this.disposed) this.evictPrefetchIfIdle(chunk);
+      });
     return chunk.request;
   }
 
