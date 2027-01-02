@@ -44,7 +44,7 @@ export const AREA_ATMOSPHERE: Readonly<Record<number, AreaAtmosphere>> = {
     fogColor: 0x1c1518, fogNear: 30, fogFar: 65,
     skyTop: 0x0b090b, skyHorizon: 0x1c1518,
     gradeTint: 0xff7a40, gradeStrength: 0.14,
-    hemisphereSky: 0x40303a, hemisphereGround: 0x241a16, hemisphereIntensity: 1.1,
+    hemisphereSky: 0x40303a, hemisphereGround: 0x241a16, hemisphereIntensity: 1.35,
     sunColor: 0xff9a5c, sunIntensity: 1.6,
   },
 };
