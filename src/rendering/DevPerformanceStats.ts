@@ -51,6 +51,25 @@ export type WorldBuildTiming = {
   completedAt: number;
 };
 
+export type WorldWarmupOutcome = 'completed' | 'cancelled' | 'failed';
+export type WorldWarmupTiming = {
+  chunkId: string;
+  kind: 'area' | 'transition';
+  count: number;
+  outcome: WorldWarmupOutcome;
+  totalMs: number;
+  compileCallMs: number;
+  compileMs: number;
+  textureCount: number;
+  texturesInitialized: number;
+  textureWorkMs: number;
+  worstTextureSliceMs: number;
+  targetType: string;
+  targetSamples: number;
+  errorName?: string;
+  completedAt: number;
+};
+
 export type EnemyActivationSource = 'proximity' | 'on-demand';
 
 type EnemyFrameCounters = {
@@ -81,6 +100,8 @@ const average = (frames: readonly EnemyFrameCounters[], key: keyof EnemyFrameCou
 export class DevPerformanceStats {
   private readonly builds = new Map<string, WorldBuildTiming>();
   private readonly buildCounts = new Map<string, number>();
+  private readonly warmups = new Map<string, WorldWarmupTiming>();
+  private readonly warmupCounts = new Map<string, number>();
   private currentEnemyFrame = emptyEnemyFrame();
   private readonly enemyFrames: EnemyFrameCounters[] = [];
   private maximumActivations = 0;
@@ -101,6 +122,16 @@ export class DevPerformanceStats {
     this.builds.set(sample.chunkId, recorded);
     if (this.builds.size > 9) this.builds.delete(this.builds.keys().next().value!);
     return { ...recorded, phases: { ...recorded.phases }, batches: recorded.batches.map((batch) => ({ ...batch })) };
+  }
+
+  recordWarmup(sample: Omit<WorldWarmupTiming, 'count' | 'completedAt'>, completedAt: number): WorldWarmupTiming {
+    const count = (this.warmupCounts.get(sample.chunkId) ?? 0) + 1;
+    const recorded = { ...sample, count, completedAt };
+    this.warmupCounts.set(sample.chunkId, count);
+    this.warmups.delete(sample.chunkId);
+    this.warmups.set(sample.chunkId, recorded);
+    if (this.warmups.size > 3) this.warmups.delete(this.warmups.keys().next().value!);
+    return { ...recorded };
   }
 
   beginEnemyFrame(): void {
@@ -129,6 +160,10 @@ export class DevPerformanceStats {
     return [...this.builds.values()].map((build) => ({
       ...build, phases: { ...build.phases }, batches: build.batches.map((batch) => ({ ...batch })),
     }));
+  }
+
+  get warmupSnapshot(): readonly WorldWarmupTiming[] {
+    return [...this.warmups.values()].map((warmup) => ({ ...warmup }));
   }
 
   get enemySnapshot(): {

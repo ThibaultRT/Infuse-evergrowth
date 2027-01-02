@@ -22,8 +22,11 @@ try {
     exportPerformanceRecorderLog,
   } = await vite.ssrLoadModule('/src/ui/PerformanceRecorderControls.ts');
   const { DevPerformanceStats } = await vite.ssrLoadModule('/src/rendering/DevPerformanceStats.ts');
-  const { WorldBuilder } = await vite.ssrLoadModule('/src/rendering/environment/WorldBuilder.ts');
+  const { WorldBuilder, WorldChunkView } = await vite.ssrLoadModule('/src/rendering/environment/WorldBuilder.ts');
   const { WorldVisualStreamingManager } = await vite.ssrLoadModule('/src/rendering/environment/WorldVisualStreamingManager.ts');
+  const { WorldChunkWarmup, shouldWarmupWorldChunk } = await vite.ssrLoadModule('/src/rendering/environment/WorldChunkWarmup.ts');
+  const { createLayoutVisualProvider } = await vite.ssrLoadModule('/src/rendering/environment/LayoutVisualProvider.ts');
+  const { PostStack } = await vite.ssrLoadModule('/src/rendering/PostStack.ts');
   const { WORLD_LAYOUTS } = await vite.ssrLoadModule('/src/data/world/index.ts');
 
   const makeHarness = (options = {}) => {
@@ -58,6 +61,7 @@ try {
       recorder,
       state,
       at(value) { now = value; },
+      get now() { return now; },
       frame(time, rendered = true, calls = 120, triangles = 394946, programs, geometries, textures) {
         now = time;
         recorder.beginAnimationFrame(time);
@@ -84,6 +88,23 @@ try {
     id: 'area:test', kind: 'area', areaId: 1, origin: [0, 0, 0], terrain: 'rift', roads: [], surfaces: [], scatters: [],
     props: Array.from({ length: 3 }, (_, index) => ({ name: `partial-${index}`, prop: 'prop.barrel', position: [0, 0, 0] })),
   });
+
+  const warmupLayout = () => ({ id: 'area:A03', kind: 'area', areaId: 3, origin: [0, 0, 0] });
+
+  const makeWarmupRenderer = (target, previousTarget, handlers = {}) => {
+    const state = { currentTarget: previousTarget, cubeFace: 2, mipmapLevel: 1 };
+    state.renderer = {
+      getRenderTarget: () => state.currentTarget,
+      getActiveCubeFace: () => state.cubeFace,
+      getActiveMipmapLevel: () => state.mipmapLevel,
+      setRenderTarget: (next, cubeFace = 0, mipmapLevel = 0) => {
+        state.currentTarget = next; state.cubeFace = cubeFace; state.mipmapLevel = mipmapLevel;
+      },
+      compileAsync: (root, camera, scene) => handlers.compileAsync?.(root, camera, scene, state) ?? Promise.resolve(root),
+      initTexture: (texture) => handlers.initTexture?.(texture, state),
+    };
+    return state;
+  };
 
   await check('Start, stop, reset, and unsaved-recording protection are explicit', () => {
     const h = makeHarness();
@@ -527,6 +548,161 @@ try {
     assert.equal(disposedGeometries, 2);
     assert.equal(disposedMaterials, 2);
     groundMaterial.dispose();
+  });
+
+  await check('Warm-up targets clone composer formatting and only A03 is selected', () => {
+    const source = new THREE.WebGLRenderTarget(390, 797, { type: THREE.HalfFloatType, samples: 4 });
+    const target = PostStack.prototype.createWarmupTarget.call({ composer: { renderTarget1: source } });
+    try {
+      assert.notEqual(target, source);
+      assert.equal(target.width, 1); assert.equal(target.height, 1);
+      assert.equal(target.texture.type, THREE.HalfFloatType);
+      assert.equal(target.samples, 4);
+      assert.equal(source.width, 390); assert.equal(source.height, 797); assert.equal(source.samples, 4);
+      assert.deepEqual(WORLD_LAYOUTS.filter(shouldWarmupWorldChunk).map((layout) => layout.id), ['area:A03']);
+    } finally {
+      target.dispose(); source.dispose();
+    }
+  });
+
+  await check('Warm-up separates compile call, driver wait, texture work, and budget yields', async () => {
+    const h = makeHarness();
+    const stats = new DevPerformanceStats();
+    const previousTarget = new THREE.WebGLRenderTarget(2, 2);
+    const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+    const view = new WorldChunkView(warmupLayout());
+    const geometry = new THREE.BoxGeometry();
+    const materials = [], textures = [];
+    let targetDisposals = 0, yields = 0;
+    target.addEventListener('dispose', () => { targetDisposals++; });
+    for (let index = 0; index < 3; index++) {
+      const texture = new THREE.Texture(), material = new THREE.MeshBasicMaterial({ map: texture });
+      textures.push(texture); materials.push(material);
+      view.root.add(new THREE.Mesh(geometry, material));
+    }
+    view.root.add(new THREE.Mesh(geometry, materials[0]));
+    const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera();
+    const state = makeWarmupRenderer(target, previousTarget, {
+      compileAsync: (root, compileCamera, compileScene, rendererState) => {
+        assert.equal(root, view.root); assert.equal(compileCamera, camera); assert.equal(compileScene, scene);
+        assert.equal(rendererState.currentTarget, target);
+        h.at(h.now + 5);
+        return Promise.resolve().then(() => {
+          assert.equal(rendererState.currentTarget, previousTarget);
+          h.at(h.now + 20);
+        });
+      },
+      initTexture: () => { h.at(h.now + 4); },
+    });
+    const warmup = new WorldChunkWarmup(state.renderer, scene, camera, () => target, stats, h.recorder, {
+      frameBudgetMs: 8, now: () => h.now, nextFrame: async () => { yields++; h.at(h.now + 16); },
+    });
+    try {
+      h.recorder.start();
+      await warmup.prepare(view);
+      assert.equal(yields, 3);
+      assert.equal(state.currentTarget, previousTarget);
+      assert.equal(state.cubeFace, 2); assert.equal(state.mipmapLevel, 1);
+      assert.equal(targetDisposals, 1);
+      h.stop(h.now);
+      const exported = h.recorder.createExport();
+      const events = exported.events.filter((event) => event.type === 'warmup-start' || event.type === 'warmup-complete');
+      assert.deepEqual(events.map((event) => [event.t, event.type]), [[0, 'warmup-start'], [85, 'warmup-complete']]);
+      const timing = events[1].data.warmup;
+      assert.equal(timing.outcome, 'completed');
+      assert.equal(timing.totalMs, 85);
+      assert.equal(timing.compileCallMs, 5); assert.equal(timing.compileMs, 25);
+      assert.equal(timing.textureCount, 3); assert.equal(timing.texturesInitialized, 3);
+      assert.equal(timing.textureWorkMs, 12); assert.equal(timing.worstTextureSliceMs, 8);
+      assert.equal(timing.targetType, 'HalfFloat'); assert.equal(timing.targetSamples, 4);
+      assert.deepEqual(stats.warmupSnapshot[0], timing);
+    } finally {
+      h.recorder.dispose(); view.dispose(); geometry.dispose();
+      materials.forEach((material) => material.dispose()); textures.forEach((texture) => texture.dispose());
+      previousTarget.dispose(); if (!targetDisposals) target.dispose();
+    }
+  });
+
+  await check('Warm-up failure is recorded and does not block atomic mounting', async () => {
+    const h = makeHarness();
+    const stats = new DevPerformanceStats();
+    const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera();
+    const previousTarget = new THREE.WebGLRenderTarget(2, 2);
+    const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+    const state = makeWarmupRenderer(target, previousTarget, { initTexture: () => { throw new Error('upload rejected'); } });
+    const warmup = new WorldChunkWarmup(state.renderer, scene, camera, () => target, stats, h.recorder, { now: () => h.now, nextFrame: async () => {} });
+    const layout = warmupLayout();
+    const view = new WorldChunkView(layout);
+    const geometry = new THREE.BoxGeometry(), texture = new THREE.Texture(), material = new THREE.MeshBasicMaterial({ map: texture });
+    view.root.add(new THREE.Mesh(geometry, material));
+    const builder = { retain: () => () => {}, prefetch: async () => {}, build: async () => view };
+    const provider = createLayoutVisualProvider(layout, builder, { onPrepare: (candidate, signal) => warmup.prepare(candidate, signal) });
+    const streaming = new WorldVisualStreamingManager(scene, [{ id: 3 }], [], [provider], { prefetchDistance: 1, mountDistance: 1, unmountDistance: 2 }, undefined, undefined, h.recorder);
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    try {
+      h.recorder.start();
+      streaming.update(3, { x: 0, z: 0 });
+      await new Promise(setImmediate);
+      assert.equal(streaming.areaIsMounted(3), true);
+      assert.equal(view.root.parent, scene);
+      assert.equal(state.currentTarget, previousTarget);
+      streaming.dispose();
+      h.stop(h.now);
+      const events = h.recorder.createExport().events;
+      const complete = events.find((event) => event.type === 'warmup-complete');
+      assert.equal(complete.data.warmup.outcome, 'failed');
+      assert.equal(complete.data.warmup.errorName, 'Error');
+      assert.equal(complete.data.warmup.textureCount, 1);
+      assert.equal(complete.data.warmup.texturesInitialized, 0);
+      const mounted = events.find((event) => event.type === 'atomic-mount' && event.data.outcome === 'mounted');
+      assert.ok(events.indexOf(complete) < events.indexOf(mounted));
+      assert.equal(stats.warmupSnapshot[0].outcome, 'failed');
+    } finally {
+      streaming.dispose(); console.warn = originalWarn; h.recorder.dispose();
+      view.dispose(); geometry.dispose(); material.dispose(); texture.dispose();
+      previousTarget.dispose(); target.dispose();
+    }
+  });
+
+  await check('Warm-up cancellation restores renderer state and disposes the unmounted view', async () => {
+    const h = makeHarness();
+    const stats = new DevPerformanceStats();
+    const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera();
+    const previousTarget = new THREE.WebGLRenderTarget(2, 2);
+    const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+    let finishCompilation;
+    const state = makeWarmupRenderer(target, previousTarget, {
+      compileAsync: (root) => new Promise((resolve) => {
+        finishCompilation = () => { h.at(h.now + 5); resolve(root); };
+      }),
+    });
+    const warmup = new WorldChunkWarmup(state.renderer, scene, camera, () => target, stats, h.recorder, { now: () => h.now, nextFrame: async () => {} });
+    const layout = warmupLayout();
+    let releases = 0, created = 0;
+    const view = new WorldChunkView(layout, () => { releases++; });
+    const provider = createLayoutVisualProvider(layout, { build: async () => view }, {
+      onPrepare: (candidate, signal) => warmup.prepare(candidate, signal), onCreated: () => { created++; },
+    });
+    const controller = new AbortController();
+    try {
+      h.recorder.start();
+      const creating = provider.create(controller.signal);
+      for (let index = 0; index < 5 && !finishCompilation; index++) await Promise.resolve();
+      assert.equal(typeof finishCompilation, 'function');
+      const rejection = assert.rejects(creating, { name: 'AbortError' });
+      controller.abort(); finishCompilation();
+      await rejection;
+      assert.equal(releases, 1); assert.equal(created, 0); assert.equal(view.root.children.length, 0);
+      assert.equal(state.currentTarget, previousTarget);
+      assert.equal(state.cubeFace, 2); assert.equal(state.mipmapLevel, 1);
+      h.stop(h.now);
+      const complete = h.recorder.createExport().events.find((event) => event.type === 'warmup-complete');
+      assert.equal(complete.data.warmup.outcome, 'cancelled');
+      assert.equal(complete.data.warmup.errorName, 'AbortError');
+    } finally {
+      h.recorder.dispose(); view.dispose(); previousTarget.dispose(); target.dispose();
+    }
   });
 
   await check('Provider prefetch starts once and completes with chunk metadata', async () => {

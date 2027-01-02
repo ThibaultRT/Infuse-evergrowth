@@ -1,5 +1,5 @@
 import type { RenderingQualitySettings } from './RenderingQuality';
-import type { WorldBuildLavaLakeTiming, WorldBuildPhase, WorldBuildTiming, WorldBuildTerrainTiming } from './DevPerformanceStats';
+import type { WorldBuildLavaLakeTiming, WorldBuildPhase, WorldBuildTiming, WorldBuildTerrainTiming, WorldWarmupTiming } from './DevPerformanceStats';
 
 export const PERFORMANCE_RECORDER_LIMITS = {
   frames: 18_000,
@@ -425,6 +425,16 @@ export class PerformanceRecorder {
   recordBuildComplete(build: WorldBuildTiming): void {
     if (!this.active) return;
     this.appendEvent('build-complete', { build });
+  }
+
+  recordWarmupStart(chunkId: string, kind: 'area' | 'transition'): void {
+    if (!this.active) return;
+    this.appendEvent('warmup-start', { chunkId, kind });
+  }
+
+  recordWarmupComplete(warmup: WorldWarmupTiming): void {
+    if (!this.active) return;
+    this.appendEvent('warmup-complete', { warmup });
   }
 
   recordArea4Terrain(chunkId: string, timing: WorldBuildTerrainTiming): void {
