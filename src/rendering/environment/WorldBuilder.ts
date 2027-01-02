@@ -9,33 +9,27 @@ import { walkSurfaceHeight } from '../../domain/world/WorldWalkSurface';
 import { createWalkSurfaceView } from './WorldWalkSurfaceView';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { BlockoutMaterial, WorldBlockoutPart } from '../../data/world/area4';
-import { createArea4Ground, createLavaBasin, createArea4LavaLake, createRiftBanks } from './Area4TerrainView';
+import { createArea4GroundBudgeted, createLavaBasin, createArea4LavaLake, createRiftBanks } from './Area4TerrainView';
 import { disposeClonedSkeletons } from '../RenderingResourceDisposal';
 import type { WorldAssetKey } from '../../data/world/WorldAssetKeys';
 import { batchWorldDressing } from './WorldDressingInstances';
 import { fitHighwoodBankMaterial } from './HighwoodTerrainView';
-import type { DevPerformanceStats, WorldBuildBatchTiming, WorldBuildPhase, WorldBuildPlacementPhase, WorldBuildTiming } from '../DevPerformanceStats';
+import type { DevPerformanceStats, WorldBuildBatchTiming, WorldBuildPhase, WorldBuildPlacementPhase, WorldBuildPlacementTiming, WorldBuildTiming } from '../DevPerformanceStats';
 import type { PerformanceRecorder } from '../PerformanceRecorder';
 import { VISUAL_STREAMING } from '../../config';
+import { nextFrame, throwIfBuildCancelled } from './WorldBuildScheduling';
+
+export { nextFrame, throwIfBuildCancelled } from './WorldBuildScheduling';
 
 export type WorldBuildMode = 'runtime' | 'inspection';
 export type WorldBuildOptions = {
   readonly signal?: AbortSignal;
   readonly frameBudgetMs?: number;
   readonly batchCap?: number;
+  readonly area4TerrainRowBatchCap?: number;
+  readonly now?: () => number;
+  readonly nextFrame?: () => Promise<void>;
 };
-
-export function throwIfBuildCancelled(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw new DOMException('Chunk build cancelled', 'AbortError');
-}
-
-export function nextFrame(): Promise<void> {
-  return new Promise((resolve) => {
-    if (typeof document !== 'undefined' && document.hidden) setTimeout(resolve, 0);
-    else if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => resolve());
-    else setTimeout(resolve, 0);
-  });
-}
 
 export class WorldChunkView {
   readonly root = new THREE.Group();
@@ -110,13 +104,17 @@ export class WorldBuilder {
   async build(layout: AnyWorldLayout, mode: WorldBuildMode = 'runtime', options: WorldBuildOptions = {}): Promise<WorldChunkView> {
     const { signal } = options;
     throwIfBuildCancelled(signal);
+    const now = options.now ?? (() => performance.now());
+    const yieldFrame = options.nextFrame ?? nextFrame;
     const collectTimings = Boolean(this.devStats || this.performanceRecorder?.recording);
     const view = new WorldChunkView(layout, this.retain(layout));
     const phases: WorldBuildTiming['phases'] = {};
     const batchTimings: WorldBuildBatchTiming[] = [];
-    const totalStartedAt = collectTimings ? performance.now() : 0;
+    let area4Terrain: WorldBuildTiming['area4Terrain'];
+    const totalStartedAt = collectTimings ? now() : 0;
     const frameBudgetMs = Math.max(0, options.frameBudgetMs ?? VISUAL_STREAMING.buildFrameBudgetMs);
     const batchCap = Math.max(1, Math.floor(options.batchCap ?? VISUAL_STREAMING.buildBatchCap));
+    const area4TerrainRowBatchCap = Math.max(1, Math.floor(options.area4TerrainRowBatchCap ?? VISUAL_STREAMING.area4TerrainRowBatchCap));
     let activePhase: WorldBuildPhase | 'setup' = 'setup';
     let worstFrameMs = 0;
     let worstFramePhase: WorldBuildPhase | null = null;
@@ -128,14 +126,14 @@ export class WorldBuilder {
     };
     const measure = async <T>(phase: WorldBuildPhase, action: () => T | Promise<T>, frameWork = false): Promise<T> => {
       activePhase = phase;
-      const startedAt = collectTimings ? performance.now() : 0;
+      const startedAt = collectTimings ? now() : 0;
       try {
         const result = await action();
         throwIfBuildCancelled(signal);
         return result;
       } finally {
         if (collectTimings) {
-          const elapsedMs = performance.now() - startedAt;
+          const elapsedMs = now() - startedAt;
           phases[phase] = elapsedMs;
           if (frameWork) recordFrame(phase, elapsedMs);
         }
@@ -144,15 +142,22 @@ export class WorldBuilder {
     try {
       await measure('prefetch', () => this.prefetch(layout));
       throwIfBuildCancelled(signal);
-      await nextFrame();
+      await yieldFrame();
       throwIfBuildCancelled(signal);
 
       const terrain = new THREE.Group();
       terrain.name = `${layout.id.replace(':', '_')}_TerrainAndRoads`;
       view.root.add(terrain);
+      const budgetedArea4 = layout.kind === 'area' && layout.areaId === 4;
       await measure('terrain', async () => {
-        if (layout.kind === 'area' && layout.areaId === 4) {
-          terrain.add(createArea4Ground(layout, this.materials.area4.ground));
+        if (budgetedArea4) {
+          const result = await createArea4GroundBudgeted(layout, this.materials.area4.ground, {
+            signal, frameBudgetMs, rowBatchCap: area4TerrainRowBatchCap, now, nextFrame: yieldFrame,
+          });
+          terrain.add(result.mesh);
+          area4Terrain = { bands: result.bands, rowWorstFrameMs: result.rowWorstFrameMs, normalsMs: result.normalsMs };
+          recordFrame('terrain', Math.max(result.rowWorstFrameMs, result.normalsMs));
+          this.performanceRecorder?.recordArea4Terrain(layout.id, area4Terrain);
         } else {
           // Rift transitions contain banks and a black closure, with no terrain mesh.
           if (layout.terrain !== 'rift') {
@@ -169,20 +174,20 @@ export class WorldBuilder {
         }
         if (layout.riftBanks) terrain.add(createRiftBanks(layout.riftBanks, layout.origin[0], this.materials.area4));
         for (const surface of layout.surfaces ?? []) terrain.add(createWorldSurface(surface, this.materials));
-      }, true);
+      }, !budgetedArea4);
       throwIfBuildCancelled(signal);
-      await nextFrame();
+      await yieldFrame();
       throwIfBuildCancelled(signal);
 
       const landmarks = new THREE.Group();
       landmarks.name = `${layout.id.replace(':', '_')}_Props`;
       view.root.add(landmarks);
       const propsWorstFrame = await measure('props', () => this.buildPlacementsBudgeted(
-        layout, layout.props, mode, frameBudgetMs, batchCap, signal, landmarks, 'props', collectTimings ? batchTimings : undefined,
+        layout, layout.props, mode, frameBudgetMs, batchCap, signal, landmarks, 'props', collectTimings ? batchTimings : undefined, now, yieldFrame,
       ));
       if (collectTimings) recordFrame('props', propsWorstFrame);
       throwIfBuildCancelled(signal);
-      await nextFrame();
+      await yieldFrame();
       throwIfBuildCancelled(signal);
 
       const scatter = new THREE.Group();
@@ -190,11 +195,11 @@ export class WorldBuilder {
       view.root.add(scatter);
       const scattersWorstFrame = await measure('scatters', () => this.buildPlacementsBudgeted(
         layout, layout.scatters.flatMap(expandWorldScatter), mode, frameBudgetMs, batchCap, signal, scatter,
-        'scatters', collectTimings ? batchTimings : undefined,
+        'scatters', collectTimings ? batchTimings : undefined, now, yieldFrame,
       ));
       if (collectTimings) recordFrame('scatters', scattersWorstFrame);
       throwIfBuildCancelled(signal);
-      await nextFrame();
+      await yieldFrame();
       throwIfBuildCancelled(signal);
 
       await measure('dressing', () => {
@@ -217,9 +222,10 @@ export class WorldBuilder {
       }, true);
       throwIfBuildCancelled(signal);
       if (collectTimings) {
-        const completedAt = performance.now();
+        const completedAt = now();
         const sample = {
           chunkId: layout.id, kind: layout.kind, phases, totalMs: completedAt - totalStartedAt, worstFrameMs, worstFramePhase, batches: batchTimings,
+          ...(area4Terrain ? { area4Terrain } : {}),
         };
         const recorded = this.devStats?.recordBuild(sample, completedAt) ?? {
           ...sample, count: 1, completedAt, sessionWorstFrameMs: sample.worstFrameMs, sessionWorstFramePhase: sample.worstFramePhase,
@@ -251,31 +257,42 @@ export class WorldBuilder {
     sink: THREE.Group,
     phase: WorldBuildPlacementPhase,
     batchTimings: WorldBuildBatchTiming[] | undefined,
+    now: () => number = () => performance.now(),
+    yieldFrame: () => Promise<void> = nextFrame,
   ): Promise<number> {
     const pending = [...placements];
     let worstFrameMs = 0;
     let batchIndex = 0;
     while (pending.length) {
       throwIfBuildCancelled(signal);
-      const frameStart = performance.now();
+      const frameStart = now();
       while (pending.length) {
         const batch = pending.splice(0, batchCap);
-        const batchStartedAt = batchTimings ? performance.now() : 0;
-        const results = await Promise.allSettled(batch.map((placement) => this.createPlacement(layout, placement, mode)));
+        const batchStartedAt = batchTimings ? now() : 0;
+        const placementTimings: WorldBuildPlacementTiming[] | undefined = batchTimings ? [] : undefined;
+        const results = await Promise.allSettled(batch.map(async (placement, index) => {
+          const startedAt = placementTimings ? now() : 0;
+          try { return await this.createPlacement(layout, placement, mode); }
+          finally {
+            if (placementTimings) placementTimings.push({
+              index, name: placement.name, prop: placement.prop, durationMs: now() - startedAt,
+            });
+          }
+        }));
         for (const result of results) if (result.status === 'fulfilled') sink.add(result.value);
         if (batchTimings) batchTimings.push({
           phase, index: batchIndex, count: batch.length, firstPlacement: batch[0]?.name ?? '–',
-          durationMs: performance.now() - batchStartedAt,
+          durationMs: now() - batchStartedAt, placements: placementTimings ?? [],
         });
         batchIndex += 1;
         throwIfBuildCancelled(signal);
         const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
         if (failed) throw failed.reason;
-        if (performance.now() - frameStart >= frameBudgetMs) break;
+        if (now() - frameStart >= frameBudgetMs) break;
       }
-      worstFrameMs = Math.max(worstFrameMs, performance.now() - frameStart);
+      worstFrameMs = Math.max(worstFrameMs, now() - frameStart);
       if (pending.length) {
-        await nextFrame();
+        await yieldFrame();
         throwIfBuildCancelled(signal);
       }
     }

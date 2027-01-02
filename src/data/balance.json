@@ -153,6 +153,7 @@
     "enemyDeactivateMeters": 54,
     "enemyActivationBudgetPerFrame": 2,
     "buildFrameBudgetMs": 8,
-    "buildBatchCap": 40
+    "buildBatchCap": 40,
+    "area4TerrainRowBatchCap": 8
   }
 }

@@ -130,6 +130,45 @@ try {
     assert.equal(exported.summary.skippedFrames, 1);
   });
 
+  await check('Quality segments export independent settings, areas, durations, and frame summaries', () => {
+    const h = makeHarness();
+    h.recorder.start();
+    h.frame(0);
+    h.frame(10);
+    h.at(20); h.recorder.recordQualityChange(0.7, 30, true);
+    h.frame(20);
+    h.at(40); h.state.areaId = 4; h.recorder.recordAreaChange(4, 1);
+    h.frame(50);
+    h.at(60); h.recorder.recordQualityChange(1, 60, false);
+    h.frame(60);
+    h.frame(100);
+    h.stop(100);
+    const exported = h.recorder.createExport();
+    assert.equal(exported.schemaVersion, 2);
+    assert.equal(exported.qualitySegments.length, 3);
+    const [first, second, third] = exported.qualitySegments;
+    assert.deepEqual(first.settings, { renderScale: 1, frameRateLimit: 60, showStats: false });
+    assert.equal(first.startT, 0); assert.equal(first.endT, 20);
+    assert.equal(first.summary.visibleDurationMs, 20);
+    assert.equal(first.summary.renderedFrames, 2);
+    assert.equal(first.summary.averageFps, 100);
+    assert.equal(first.summary.p95RenderedFrameMs, 10);
+    assert.deepEqual(second.settings, { renderScale: 0.7, frameRateLimit: 30, showStats: true });
+    assert.equal(second.startT, 20); assert.equal(second.endT, 60);
+    assert.deepEqual(second.areaIds, [1, 4]);
+    assert.equal(second.summary.visibleDurationMs, 40);
+    assert.equal(second.summary.averageFps, 50);
+    assert.equal(second.summary.p95RenderedFrameMs, 30);
+    assert.equal(second.summary.maxRenderedFrameMs, 30);
+    assert.deepEqual(third.settings, { renderScale: 1, frameRateLimit: 60, showStats: false });
+    assert.deepEqual(third.areaIds, [4]);
+    assert.equal(third.startT, 60); assert.equal(third.endT, 100);
+    assert.equal(third.summary.p95RenderedFrameMs, 40);
+    assert.equal(exported.frames[2].renderDt, 10, 'Raw cross-boundary intervals remain available');
+    assert.deepEqual(exported.frames.map((frame) => frame.qualitySegmentIndex), [0, 0, 1, 1, 2, 2]);
+    assert.equal(exported.summary.renderedFrames, 6);
+  });
+
   await check('Injected-clock summaries use visible average FPS and nearest-rank p95/max', () => {
     const h = makeHarness();
     h.recorder.start();
@@ -179,6 +218,9 @@ try {
     assert.deepEqual(exported.events.filter((event) => event.type === 'visibilitychange').map((event) => event.data.hidden), [true, false]);
     assert.equal(exported.summary.p95RenderedFrameMs, 100);
     near(exported.summary.maxRenderedFrameMs, 100);
+    assert.equal(exported.qualitySegments.length, 1);
+    assert.equal(exported.qualitySegments[0].summary.visibleDurationMs, 500);
+    assert.equal(exported.qualitySegments[0].summary.hiddenDurationMs, 4700);
   });
 
   await check('Frame-cap auto-stop is clean and enables export', () => {
@@ -208,7 +250,7 @@ try {
     h.stop(30);
     const serialized = h.recorder.serialize();
     const exported = JSON.parse(serialized);
-    assert.equal(exported.schemaVersion, 1);
+    assert.equal(exported.schemaVersion, 2);
     assert.deepEqual(exported.build, { version: '0.95.0', mode: 'stats' });
     assert.equal(exported.startedAt, new Date(baseWall).toISOString());
     assert.equal(exported.endedAt, new Date(baseWall + 30).toISOString());
@@ -317,7 +359,16 @@ try {
       assert.deepEqual(build.batches.map((batch) => batch.count), [2, 1]);
       assert.deepEqual(build.batches.map((batch) => batch.index), [0, 1]);
       assert.deepEqual(build.batches.map((batch) => batch.firstPlacement), ['partial-0', 'partial-2']);
-      for (const batch of build.batches) { assert.equal(batch.phase, 'props'); assert.equal(typeof batch.durationMs, 'number'); }
+      for (const batch of build.batches) {
+        assert.equal(batch.phase, 'props'); assert.equal(typeof batch.durationMs, 'number');
+        assert.equal(batch.placements.length, batch.count);
+        for (const placement of batch.placements) {
+          assert.equal(typeof placement.durationMs, 'number');
+          assert.equal(typeof placement.name, 'string');
+          assert.equal(typeof placement.prop, 'string');
+        }
+      }
+      assert.deepEqual(build.batches.flatMap((batch) => batch.placements).map((placement) => placement.name), ['partial-0', 'partial-1', 'partial-2']);
       assert.equal(stats.buildSnapshot[0].count, 1);
       assert.equal(stats.buildSnapshot[0].sessionWorstFrameMs, stats.buildSnapshot[0].worstFrameMs);
     });
@@ -354,6 +405,72 @@ try {
       assert.equal(disposedGeometries, 2);
       assert.equal(disposedMaterials, 2);
     });
+  });
+
+  await check('Deferred A04 placement cancellation disposes late partial builds without completion', async () => {
+    const h = makeHarness();
+    h.recorder.start();
+    let releases = 0, disposedGeometries = 0, disposedMaterials = 0;
+    const assets = { retain: () => () => { releases++; }, preload: async () => {} };
+    const groundMaterial = new THREE.MeshBasicMaterial();
+    const builder = new WorldBuilder(assets, { area4: { ground: groundMaterial } }, new DevPerformanceStats(), h.recorder);
+    const controller = new AbortController();
+    let resolveFirst, markFirstStarted;
+    const firstStarted = new Promise((resolve) => { markFirstStarted = resolve; });
+    const firstPending = new Promise((resolve) => { resolveFirst = resolve; });
+    const makeMesh = () => {
+      const geometry = new THREE.BoxGeometry(), material = new THREE.MeshBasicMaterial();
+      geometry.addEventListener('dispose', () => disposedGeometries++);
+      material.addEventListener('dispose', () => disposedMaterials++);
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.userData.worldOwnedGeometry = true;
+      mesh.userData.worldOwnedMaterial = true;
+      return mesh;
+    };
+    let placementCalls = 0;
+    builder.createPlacement = async () => {
+      placementCalls++;
+      if (placementCalls === 1) {
+        markFirstStarted();
+        return firstPending;
+      }
+      return makeMesh();
+    };
+    const layout = {
+      ...buildLayout(), id: 'area:A04', areaId: 4, terrain: 'ash', origin: [36, 0, 60],
+      visualSize: { width: 1, height: 1 }, roads: [], encounterSpots: [],
+    };
+    const building = builder.build(layout, 'runtime', {
+      signal: controller.signal,
+      batchCap: 2,
+      nextFrame: () => Promise.resolve(),
+    });
+    const rejection = assert.rejects(building, { name: 'AbortError' });
+    await firstStarted;
+    controller.abort();
+    resolveFirst(makeMesh());
+    await rejection;
+    h.stop(20);
+    const exported = h.recorder.createExport();
+    const event = exported.events.find((candidate) => candidate.type === 'build-cancelled');
+    assert.ok(event);
+    assert.equal(event.data.chunkId, 'area:A04');
+    assert.equal(event.data.phase, 'props');
+    assert.equal(event.data.errorName, 'AbortError');
+    assert.equal(event.data.disposalOutcome, 'disposed');
+    const terrainEvent = exported.events.find((candidate) => candidate.type === 'area4-terrain');
+    assert.ok(terrainEvent);
+    assert.equal(terrainEvent.data.chunkId, 'area:A04');
+    assert.ok(terrainEvent.data.bands.length > 0);
+    assert.equal(typeof terrainEvent.data.rowWorstFrameMs, 'number');
+    assert.equal(typeof terrainEvent.data.normalsMs, 'number');
+    assert.equal(exported.events.some((candidate) => candidate.type === 'build-complete'), false);
+    assert.equal(exported.events.some((candidate) => candidate.type === 'atomic-mount' && candidate.data.outcome === 'mounted'), false);
+    assert.equal(placementCalls, 2);
+    assert.equal(releases, 1);
+    assert.equal(disposedGeometries, 2);
+    assert.equal(disposedMaterials, 2);
+    groundMaterial.dispose();
   });
 
   await check('Atomic mount and unmount outcomes are recorded', async () => {
@@ -447,7 +564,7 @@ try {
       assert.equal(anchorClicks, 2);
       assert.equal(anchorRemovals, 2);
       assert.equal(revocations, 3);
-      for (const blob of blobs) assert.equal(JSON.parse(await blob.text()).schemaVersion, 1);
+      for (const blob of blobs) assert.equal(JSON.parse(await blob.text()).schemaVersion, 2);
     } finally {
       globalNames.forEach((name, index) => { const descriptor = globals[index]; if (descriptor) Object.defineProperty(globalThis, name, descriptor); else delete globalThis[name]; });
       if (createDescriptor) Object.defineProperty(URL, 'createObjectURL', createDescriptor); else delete URL.createObjectURL;

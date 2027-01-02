@@ -1,11 +1,31 @@
 export type WorldBuildPhase = 'prefetch' | 'terrain' | 'props' | 'scatters' | 'dressing';
 export type WorldBuildPlacementPhase = 'props' | 'scatters';
+export type WorldBuildPlacementTiming = {
+  index: number;
+  name: string;
+  prop: string;
+  durationMs: number;
+};
 export type WorldBuildBatchTiming = {
   phase: WorldBuildPlacementPhase;
   index: number;
   count: number;
   firstPlacement: string;
   durationMs: number;
+  placements: readonly WorldBuildPlacementTiming[];
+};
+export type WorldBuildTerrainBandTiming = {
+  index: number;
+  frameIndex: number;
+  startRow: number;
+  endRow: number;
+  rows: number;
+  durationMs: number;
+};
+export type WorldBuildTerrainTiming = {
+  bands: readonly WorldBuildTerrainBandTiming[];
+  rowWorstFrameMs: number;
+  normalsMs: number;
 };
 export type WorldBuildTiming = {
   chunkId: string;
@@ -18,6 +38,7 @@ export type WorldBuildTiming = {
   sessionWorstFrameMs: number;
   sessionWorstFramePhase: WorldBuildPhase | null;
   batches: readonly WorldBuildBatchTiming[];
+  area4Terrain?: WorldBuildTerrainTiming;
   completedAt: number;
 };
 

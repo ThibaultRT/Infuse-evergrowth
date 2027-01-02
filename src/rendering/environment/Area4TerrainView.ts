@@ -3,6 +3,7 @@ import { AREA4_SPEC, RIFT_SOUTH_Z } from '../../data/world/area4';
 import { AREA4_BOUNDARY_SPEC, AREA4_SOUTH_GROUND_Z } from '../../data/world/area4Boundaries';
 import type { AreaWorldLayout, WorldRiftBank } from '../../data/world/WorldLayout';
 import { sampleWorldRoad } from './WorldGeometry';
+import { nextFrame, throwIfBuildCancelled } from './WorldBuildScheduling';
 
 type Point = readonly [number, number, number];
 export type Area4MaterialSet = {
@@ -75,16 +76,68 @@ class ColoredFaces {
   }
 }
 
-/** The same authored curves paint the routes into flat ground, with soft ash edges. */
-export function createArea4Ground(layout: AreaWorldLayout, material: THREE.Material): THREE.Mesh {
-  const paths = layout.roads.map((road) => ({ points: sampleWorldRoad(road), halfWidth: road.width / 2 }));
+type Area4GroundContext = {
+  readonly layout: AreaWorldLayout;
+  readonly paths: readonly { points: ReturnType<typeof sampleWorldRoad>; halfWidth: number }[];
+  readonly minZ: number;
+  readonly maxZ: number;
+  readonly width: number;
+  readonly columns: number;
+  readonly rows: number;
+  readonly positions: number[];
+  readonly colors: number[];
+  readonly uvs: number[];
+  readonly indices: number[];
+  readonly charcoal: THREE.Color;
+  readonly ash: THREE.Color;
+  readonly trail: THREE.Color;
+};
+
+export type Area4GroundBandTiming = {
+  readonly index: number;
+  readonly frameIndex: number;
+  readonly startRow: number;
+  readonly endRow: number;
+  readonly rows: number;
+  readonly durationMs: number;
+};
+
+export type Area4GroundBudgetResult = {
+  readonly mesh: THREE.Mesh;
+  readonly bands: readonly Area4GroundBandTiming[];
+  readonly rowWorstFrameMs: number;
+  readonly normalsMs: number;
+};
+
+export type Area4GroundBudgetOptions = {
+  readonly signal?: AbortSignal;
+  readonly frameBudgetMs: number;
+  readonly rowBatchCap: number;
+  readonly now?: () => number;
+  readonly nextFrame?: () => Promise<void>;
+};
+
+function createArea4GroundContext(layout: AreaWorldLayout): Area4GroundContext {
   const minZ = RIFT_SOUTH_Z - layout.origin[2], maxZ = AREA4_SOUTH_GROUND_Z;
-  const width = layout.visualSize.width, columns = Math.ceil(width), rows = Math.ceil(maxZ - minZ);
-  const positions: number[] = [], colors: number[] = [], uvs: number[] = [], indices: number[] = [];
-  const charcoal = new THREE.Color(0x303034), ash = new THREE.Color(0x777579), trail = new THREE.Color(0xa59e93);
-  for (let row = 0; row <= rows; row++) for (let column = 0; column <= columns; column++) {
+  const width = layout.visualSize.width;
+  return {
+    layout,
+    paths: layout.roads.map((road) => ({ points: sampleWorldRoad(road), halfWidth: road.width / 2 })),
+    minZ, maxZ, width,
+    columns: Math.ceil(width),
+    rows: Math.ceil(maxZ - minZ),
+    positions: [], colors: [], uvs: [], indices: [],
+    charcoal: new THREE.Color(0x303034),
+    ash: new THREE.Color(0x777579),
+    trail: new THREE.Color(0xa59e93),
+  };
+}
+
+function appendArea4GroundRows(context: Area4GroundContext, firstRow: number, lastRow: number): void {
+  const { layout, paths, minZ, maxZ, width, columns, positions, colors, uvs, indices, charcoal, ash, trail } = context;
+  for (let row = firstRow; row <= lastRow; row++) for (let column = 0; column <= columns; column++) {
     const x = -width / 2 + width * column / columns + (column > 0 && column < columns ? (grain(column, row) - .5) * .55 : 0);
-    const z = minZ + (maxZ - minZ) * row / rows + (row > 0 && row < rows ? (grain(row, column) - .5) * .55 : 0);
+    const z = minZ + (maxZ - minZ) * row / context.rows + (row > 0 && row < context.rows ? (grain(row, column) - .5) * .55 : 0);
     let route = 0;
     for (const path of paths) for (let i = 1; i < path.points.length; i++) {
       const a = path.points[i - 1], b = path.points[i], dx = b.x - a.x, dz = b.z - a.z;
@@ -97,22 +150,77 @@ export function createArea4Ground(layout: AreaWorldLayout, material: THREE.Mater
     positions.push(x, 0, z);
     colors.push(...color.toArray());
     uvs.push(x / 4, z / 4);
-    if (row < rows && column < columns) {
+    if (row < context.rows && column < columns) {
       const i = row * (columns + 1) + column;
       indices.push(i, i + columns + 1, i + 1, i + 1, i + columns + 1, i + columns + 2);
     }
   }
+}
+
+function finalizeArea4Ground(
+  context: Area4GroundContext,
+  material: THREE.Material,
+  beforeNormals?: () => void,
+  afterNormals?: () => void,
+): THREE.Mesh {
   const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geometry.setIndex(indices);
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(context.positions, 3));
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(context.colors, 3));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(context.uvs, 2));
+  geometry.setIndex(context.indices);
+  beforeNormals?.();
   geometry.computeVertexNormals();
+  afterNormals?.();
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = 'A04_AshAndCharcoalGround';
   mesh.receiveShadow = true;
-  mesh.userData = { worldOwnedGeometry: true, authoredRoads: layout.roads.map((road) => road.name) };
+  mesh.userData = { worldOwnedGeometry: true, authoredRoads: context.layout.roads.map((road) => road.name) };
   return mesh;
+}
+
+/** The same authored curves paint the routes into flat ground, with soft ash edges. */
+export function createArea4Ground(layout: AreaWorldLayout, material: THREE.Material): THREE.Mesh {
+  const context = createArea4GroundContext(layout);
+  appendArea4GroundRows(context, 0, context.rows);
+  return finalizeArea4Ground(context, material);
+}
+
+export async function createArea4GroundBudgeted(
+  layout: AreaWorldLayout,
+  material: THREE.Material,
+  options: Area4GroundBudgetOptions,
+): Promise<Area4GroundBudgetResult> {
+  const now = options.now ?? (() => performance.now());
+  const yieldFrame = options.nextFrame ?? nextFrame;
+  const rowBatchCap = Math.max(1, Math.floor(options.rowBatchCap));
+  const frameBudgetMs = Math.max(0, options.frameBudgetMs);
+  const context = createArea4GroundContext(layout);
+  const bands: Area4GroundBandTiming[] = [];
+  let row = 0, frameIndex = 0, frameWorkMs = 0, rowWorstFrameMs = 0;
+  while (row <= context.rows) {
+    throwIfBuildCancelled(options.signal);
+    const endRow = Math.min(context.rows, row + rowBatchCap - 1);
+    const startedAt = now();
+    appendArea4GroundRows(context, row, endRow);
+    const durationMs = now() - startedAt;
+    frameWorkMs += durationMs;
+    bands.push({ index: bands.length, frameIndex, startRow: row, endRow, rows: endRow - row + 1, durationMs });
+    row = endRow + 1;
+    throwIfBuildCancelled(options.signal);
+    if (row <= context.rows && frameWorkMs >= frameBudgetMs) {
+      rowWorstFrameMs = Math.max(rowWorstFrameMs, frameWorkMs);
+      await yieldFrame();
+      throwIfBuildCancelled(options.signal);
+      frameIndex += 1;
+      frameWorkMs = 0;
+    }
+  }
+  rowWorstFrameMs = Math.max(rowWorstFrameMs, frameWorkMs);
+  await yieldFrame();
+  throwIfBuildCancelled(options.signal);
+  let normalsStartedAt = 0, normalsMs = 0;
+  const mesh = finalizeArea4Ground(context, material, () => { normalsStartedAt = now(); }, () => { normalsMs = now() - normalsStartedAt; });
+  return { mesh, bands, rowWorstFrameMs, normalsMs };
 }
 
 /** Each bank owns its land cap and fractured wall; the far end is already black. */
