@@ -129,7 +129,8 @@ export const VISUAL_STREAMING = {
   enemyDeactivateDistance: balance.visualStreaming.enemyDeactivateMeters,
   enemyActivationBudgetPerFrame: balance.visualStreaming.enemyActivationBudgetPerFrame,
   buildFrameBudgetMs: balance.visualStreaming.buildFrameBudgetMs,
-  buildBatchCap: balance.visualStreaming.buildBatchCap
+  buildBatchCap: balance.visualStreaming.buildBatchCap,
+  area4TerrainRowBatchCap: balance.visualStreaming.area4TerrainRowBatchCap
 } as const;
 
 export const AUTOSAVE_INTERVAL_MS = balance.persistence.autosaveSeconds * 1000;

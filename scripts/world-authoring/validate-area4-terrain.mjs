@@ -25,7 +25,47 @@ export async function validateArea4Terrain(vite) {
     assert.ok(position.getZ(i) + layout.origin[2] >= RIFT_SOUTH_Z, 'Ash ground covers the rift.');
   }
   let triangles = ground.geometry.index.count / 3;
+  let clock = 0, frameYields = 0;
+  const budgeted = await terrain.createArea4GroundBudgeted(layout, materials.area4.ground, {
+    frameBudgetMs: 8,
+    rowBatchCap: 8,
+    now: () => { clock += 2; return clock; },
+    nextFrame: async () => { frameYields++; clock += 16; },
+  });
+  const budgetedGround = budgeted.mesh;
+  for (const name of ['position', 'color', 'uv', 'normal']) {
+    const expected = ground.geometry.attributes[name], actual = budgetedGround.geometry.attributes[name];
+    assert.equal(actual.count, expected.count, `Budgeted ${name} count changed`);
+    assert.equal(actual.itemSize, expected.itemSize, `Budgeted ${name} item size changed`);
+    for (let index = 0; index < expected.array.length; index++) assert.equal(actual.array[index], expected.array[index], `Budgeted ${name} changed at ${index}`);
+  }
+  assert.deepEqual([...budgetedGround.geometry.index.array], [...ground.geometry.index.array], 'Budgeted terrain indices changed');
+  assert.equal(budgetedGround.name, ground.name);
+  assert.equal(budgetedGround.receiveShadow, ground.receiveShadow);
+  assert.deepEqual(budgetedGround.userData, ground.userData);
+  assert.ok(budgeted.bands.length > 1);
+  assert.ok(budgeted.bands.every((band) => band.rows <= 8 && band.durationMs >= 0));
+  assert.ok(frameYields >= 2, 'Terrain rows and normals must yield to the frame scheduler');
+  assert.equal(budgeted.rowWorstFrameMs, 8);
+  assert.equal(budgeted.normalsMs, 2);
   ground.geometry.dispose();
+  budgetedGround.geometry.dispose();
+
+  const rowController = new AbortController();
+  let releaseRowFrame;
+  const rowFrame = new Promise((resolve) => { releaseRowFrame = resolve; });
+  let rowClock = 0;
+  const cancelledRows = terrain.createArea4GroundBudgeted(layout, materials.area4.ground, {
+    signal: rowController.signal,
+    frameBudgetMs: 0,
+    rowBatchCap: 8,
+    now: () => rowClock++,
+    nextFrame: () => rowFrame,
+  });
+  const rowRejection = assert.rejects(cancelledRows, { name: 'AbortError' });
+  rowController.abort();
+  releaseRowFrame();
+  await rowRejection;
 
   for (const chunk of WORLD_LAYOUTS.filter((chunk) => chunk.terrainCutouts?.some((cutout) => cutout.open))) {
     const mesh = createWorldTerrain(chunk, materials.abyss), { index, attributes } = mesh.geometry;

@@ -1,5 +1,5 @@
 import type { RenderingQualitySettings } from './RenderingQuality';
-import type { WorldBuildPhase, WorldBuildTiming } from './DevPerformanceStats';
+import type { WorldBuildPhase, WorldBuildTiming, WorldBuildTerrainTiming } from './DevPerformanceStats';
 
 export const PERFORMANCE_RECORDER_LIMITS = {
   frames: 18_000,
@@ -16,6 +16,7 @@ export type PerformanceFrameSample = {
   rendered: boolean;
   renderDt: number | null;
   areaId: number;
+  qualitySegmentIndex?: number;
   skipReason?: PerformanceFrameSkipReason;
   calls?: number;
   triangles?: number;
@@ -66,6 +67,25 @@ export type PerformanceSummary = {
   p95Method: 'nearest-rank';
 };
 
+export type PerformanceQualitySegmentExport = {
+  index: number;
+  startT: number;
+  endT: number;
+  settings: RenderingQualitySettings;
+  areaIds: number[];
+  summary: PerformanceSummary;
+};
+
+type MutableQualitySegment = {
+  index: number;
+  startT: number;
+  endT: number | null;
+  settings: RenderingQualitySettings;
+  areaIds: Set<number>;
+  visibleDurationMs: number;
+  hiddenDurationMs: number;
+};
+
 export type PerformanceRecorderStatus = {
   recording: boolean;
   hidden: boolean;
@@ -78,13 +98,14 @@ export type PerformanceRecorderStatus = {
 };
 
 export type PerformanceLogExport = {
-  schemaVersion: 1;
+  schemaVersion: 2;
   build: { version: string; mode: string };
   startedAt: string;
   endedAt: string;
   device: PerformanceDeviceMetadata;
   settings: RenderingQualitySettings;
   summary: PerformanceSummary;
+  qualitySegments: PerformanceQualitySegmentExport[];
   frames: PerformanceFrameSample[];
   events: PerformanceLogEvent[];
   cache: PerformanceCacheSample[];
@@ -183,6 +204,8 @@ export class PerformanceRecorder {
   private readonly frameBuffer: PerformanceFrameSample[] = [];
   private readonly eventBuffer: PerformanceLogEvent[] = [];
   private readonly cacheBuffer: PerformanceCacheSample[] = [];
+  private readonly qualitySegments: MutableQualitySegment[] = [];
+  private currentQualitySegment: MutableQualitySegment | null = null;
   private active = false;
   private disposed = false;
   private hidden = false;
@@ -245,6 +268,8 @@ export class PerformanceRecorder {
     this.frameBuffer.length = 0;
     this.eventBuffer.length = 0;
     this.cacheBuffer.length = 0;
+    this.qualitySegments.length = 0;
+    this.currentQualitySegment = null;
     this.pendingFrame = null;
     this.stoppedSummary = null;
     this.stopReason = null;
@@ -265,6 +290,8 @@ export class PerformanceRecorder {
     this.hidden = this.readHidden();
     this.visibleSegmentStartedAt = this.hidden ? null : this.startedMonotonic;
     this.hiddenSegmentStartedAt = this.hidden ? this.startedMonotonic : null;
+    this.beginQualitySegment(this.settingsMetadata, this.startedMonotonic);
+    this.lastCacheAt = this.startedMonotonic;
     this.active = true;
     this.appendEvent('recording-start', { hidden: this.hidden }, this.startedMonotonic);
     return true;
@@ -279,6 +306,8 @@ export class PerformanceRecorder {
     this.frameBuffer.length = 0;
     this.eventBuffer.length = 0;
     this.cacheBuffer.length = 0;
+    this.qualitySegments.length = 0;
+    this.currentQualitySegment = null;
     this.stoppedSummary = null;
   }
 
@@ -292,12 +321,15 @@ export class PerformanceRecorder {
     if (!this.active || this.hidden) return;
     const rafDt = this.previousAnimationFrameAt === null ? null : Math.max(0, now - this.previousAnimationFrameAt);
     this.previousAnimationFrameAt = now;
+    const areaId = this.readAreaId();
+    this.currentQualitySegment?.areaIds.add(areaId);
     this.pendingFrame = {
       t: Math.max(0, now - this.startedMonotonic),
       rafDt,
       rendered: false,
       renderDt: null,
-      areaId: this.readAreaId(),
+      areaId,
+      qualitySegmentIndex: this.currentQualitySegment?.index ?? 0,
     };
     if (now - this.lastCacheAt >= CACHE_INTERVAL_MS) this.captureCache('periodic', now);
   }
@@ -308,7 +340,9 @@ export class PerformanceRecorder {
     this.pendingFrame = null;
     sample.rendered = false;
     sample.renderDt = null;
-    sample.areaId = this.readAreaId();
+    const areaId = this.readAreaId();
+    this.currentQualitySegment?.areaIds.add(areaId);
+    sample.areaId = areaId;
     sample.skipReason = reason;
     this.pushFrame(sample);
   }
@@ -319,7 +353,9 @@ export class PerformanceRecorder {
     this.pendingFrame = null;
     const now = this.startedMonotonic + sample.t;
     sample.rendered = true;
-    sample.areaId = this.readAreaId();
+    const areaId = this.readAreaId();
+    this.currentQualitySegment?.areaIds.add(areaId);
+    sample.areaId = areaId;
     sample.renderDt = this.previousRenderedAt === null ? null : Math.max(0, now - this.previousRenderedAt);
     this.previousRenderedAt = now;
     if (calls !== undefined) sample.calls = calls;
@@ -346,11 +382,19 @@ export class PerformanceRecorder {
 
   recordQualityChange(renderScale: RenderingQualitySettings['renderScale'], frameRateLimit: RenderingQualitySettings['frameRateLimit'], showStats: boolean): void {
     if (!this.active) return;
-    this.appendEvent('quality-change', { settings: { renderScale, frameRateLimit, showStats } });
+    const now = this.now();
+    const settings = { renderScale, frameRateLimit, showStats };
+    this.closeSegments(now);
+    this.endQualitySegment(now);
+    this.beginQualitySegment(settings, now);
+    this.visibleSegmentStartedAt = this.hidden ? null : now;
+    this.hiddenSegmentStartedAt = this.hidden ? now : null;
+    this.appendEvent('quality-change', { settings }, now);
   }
 
   recordAreaChange(areaId: number, previousAreaId?: number): void {
     if (!this.active) return;
+    this.currentQualitySegment?.areaIds.add(areaId);
     this.appendEvent('area-change', { areaId, ...(previousAreaId === undefined ? {} : { previousAreaId }) });
   }
 
@@ -362,6 +406,11 @@ export class PerformanceRecorder {
   recordBuildComplete(build: WorldBuildTiming): void {
     if (!this.active) return;
     this.appendEvent('build-complete', { build });
+  }
+
+  recordArea4Terrain(chunkId: string, timing: WorldBuildTerrainTiming): void {
+    if (!this.active) return;
+    this.appendEvent('area4-terrain', { chunkId, ...timing });
   }
 
   recordBuildCancellation(chunkId: string, phase: WorldBuildPhase | 'setup', error: unknown, disposalOutcome: 'disposed' | 'failed'): void {
@@ -408,13 +457,14 @@ export class PerformanceRecorder {
     if (this.active) throw new Error('Stop the performance recording before exporting it.');
     if (!this.hasSamples || !this.startedAt || !this.endedAt) throw new Error('No performance recording is available to export.');
     return {
-      schemaVersion: 1,
+      schemaVersion: 2,
       build: { ...this.buildMetadata },
       startedAt: this.startedAt,
       endedAt: this.endedAt,
       device: { ...this.deviceMetadata, viewport: { ...this.deviceMetadata.viewport } },
       settings: { ...this.settingsMetadata },
       summary: { ...(this.stoppedSummary ?? summarizePerformanceFrames(this.frameBuffer, this.visibleDurationMs, this.hiddenDurationMs)) },
+      qualitySegments: this.createQualitySegmentExports(),
       frames: this.frameBuffer.map((frame) => ({ ...frame })),
       events: this.eventBuffer.map((event) => ({ ...event, ...(event.data ? { data: structuredClone(event.data) } : {}) })),
       cache: this.cacheBuffer.map((sample) => ({ ...sample })),
@@ -430,6 +480,41 @@ export class PerformanceRecorder {
 
   serialize(): string { return JSON.stringify(this.createExport(), null, 2); }
 
+  private beginQualitySegment(settings: RenderingQualitySettings, now: number): void {
+    const segment: MutableQualitySegment = {
+      index: this.qualitySegments.length,
+      startT: now,
+      endT: null,
+      settings: { ...settings },
+      areaIds: new Set([this.readAreaId()]),
+      visibleDurationMs: 0,
+      hiddenDurationMs: 0,
+    };
+    this.qualitySegments.push(segment);
+    this.currentQualitySegment = segment;
+  }
+
+  private endQualitySegment(now: number): void {
+    if (!this.currentQualitySegment) return;
+    this.currentQualitySegment.endT = now;
+    this.currentQualitySegment = null;
+  }
+
+  private createQualitySegmentExports(): PerformanceQualitySegmentExport[] {
+    return this.qualitySegments.map((segment) => {
+      const frames = this.frameBuffer.filter((frame) => (frame.qualitySegmentIndex ?? 0) === segment.index);
+      const summaryFrames = frames.map((frame, index) => index === 0 ? { ...frame, rafDt: null, renderDt: null } : frame);
+      return {
+        index: segment.index,
+        startT: rounded(segment.startT - this.startedMonotonic),
+        endT: rounded((segment.endT ?? segment.startT) - this.startedMonotonic),
+        settings: { ...segment.settings },
+        areaIds: [...segment.areaIds].sort((left, right) => left - right),
+        summary: summarizePerformanceFrames(summaryFrames, segment.visibleDurationMs, segment.hiddenDurationMs),
+      };
+    });
+  }
+
   private pushFrame(sample: PerformanceFrameSample): void {
     this.frameBuffer.push(sample);
     if (this.frameBuffer.length >= this.frameCapacity) this.finish('buffer-limit', this.startedMonotonic + sample.t);
@@ -439,6 +524,7 @@ export class PerformanceRecorder {
     if (!this.active) return;
     this.appendEvent('recording-stop', { reason }, now);
     this.closeSegments(now);
+    this.endQualitySegment(now);
     this.active = false;
     this.pendingFrame = null;
     this.previousAnimationFrameAt = null;
@@ -475,11 +561,15 @@ export class PerformanceRecorder {
 
   private closeSegments(now: number): void {
     if (this.visibleSegmentStartedAt !== null) {
-      this.visibleDurationMs += Math.max(0, now - this.visibleSegmentStartedAt);
+      const elapsed = Math.max(0, now - this.visibleSegmentStartedAt);
+      this.visibleDurationMs += elapsed;
+      if (this.currentQualitySegment) this.currentQualitySegment.visibleDurationMs += elapsed;
       this.visibleSegmentStartedAt = null;
     }
     if (this.hiddenSegmentStartedAt !== null) {
-      this.hiddenDurationMs += Math.max(0, now - this.hiddenSegmentStartedAt);
+      const elapsed = Math.max(0, now - this.hiddenSegmentStartedAt);
+      this.hiddenDurationMs += elapsed;
+      if (this.currentQualitySegment) this.currentQualitySegment.hiddenDurationMs += elapsed;
       this.hiddenSegmentStartedAt = null;
     }
   }

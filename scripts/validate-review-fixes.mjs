@@ -315,7 +315,7 @@ try {
     const stats = new DevPerformanceStats();
     stats.recordBuild({ chunkId: 'area:1', kind: 'area', phases: { terrain: 4 }, totalMs: 10, worstFrameMs: 7, worstFramePhase: 'terrain', batches: [] }, 100);
     stats.recordBuild({ chunkId: 'area:1', kind: 'area', phases: { terrain: 3 }, totalMs: 8, worstFrameMs: 3, worstFramePhase: 'props', batches: [
-      { phase: 'props', index: 0, count: 40, firstPlacement: 'A04_Prop', durationMs: 3 },
+      { phase: 'props', index: 0, count: 40, firstPlacement: 'A04_Prop', durationMs: 3, placements: [] },
     ] }, 200);
     assert.equal(stats.buildSnapshot[0].count, 2);
     assert.equal(stats.buildSnapshot[0].phases.terrain, 3);
@@ -361,6 +361,7 @@ try {
   await check('Placement builds enforce the wall-clock budget and hard batch cap', async () => {
     assert.equal(VISUAL_STREAMING.buildFrameBudgetMs, 8);
     assert.equal(VISUAL_STREAMING.buildBatchCap, 40);
+    assert.equal(VISUAL_STREAMING.area4TerrainRowBatchCap, 8);
     const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
     const originalFrame = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
     const originalNow = Object.getOwnPropertyDescriptor(performance, 'now');
@@ -391,6 +392,10 @@ try {
       near(batches[2].durationMs, .625);
       assert.equal(batches[0].firstPlacement, 'placement-0');
       assert.equal(batches[2].firstPlacement, 'placement-80');
+      assert.equal(batches.flatMap((batch) => batch.placements).length, 85);
+      assert.equal(batches[0].placements[0].name, 'placement-0');
+      assert.equal(batches[2].placements[0].name, 'placement-80');
+      assert.equal(typeof batches[0].placements[0].durationMs, 'number');
     } finally {
       if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument); else delete globalThis.document;
       if (originalFrame) Object.defineProperty(globalThis, 'requestAnimationFrame', originalFrame); else delete globalThis.requestAnimationFrame;
