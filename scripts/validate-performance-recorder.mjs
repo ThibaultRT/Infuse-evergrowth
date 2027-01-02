@@ -24,6 +24,7 @@ try {
   const { DevPerformanceStats } = await vite.ssrLoadModule('/src/rendering/DevPerformanceStats.ts');
   const { WorldBuilder } = await vite.ssrLoadModule('/src/rendering/environment/WorldBuilder.ts');
   const { WorldVisualStreamingManager } = await vite.ssrLoadModule('/src/rendering/environment/WorldVisualStreamingManager.ts');
+  const { WORLD_LAYOUTS } = await vite.ssrLoadModule('/src/data/world/index.ts');
 
   const makeHarness = (options = {}) => {
     let now = 0;
@@ -372,6 +373,45 @@ try {
       assert.equal(stats.buildSnapshot[0].count, 1);
       assert.equal(stats.buildSnapshot[0].sessionWorstFrameMs, stats.buildSnapshot[0].worstFrameMs);
     });
+  });
+
+  await check('A04 lava-lake phases export separately from concurrent placement timing', async () => {
+    const h = makeHarness();
+    h.recorder.start();
+    const stats = new DevPerformanceStats();
+    const materials = { area4: {
+      ground: new THREE.MeshBasicMaterial(), rock: new THREE.MeshBasicMaterial(),
+      depth: new THREE.MeshBasicMaterial(), molten: new THREE.MeshBasicMaterial(),
+    } };
+    const builder = new WorldBuilder({ retain: () => () => {}, preload: async () => {} }, materials, stats, h.recorder);
+    const source = WORLD_LAYOUTS.find((chunk) => chunk.id === 'area:A04');
+    const layout = {
+      ...source,
+      props: source.props.filter((placement) => placement.name === 'A04_South_Lava_Transition'),
+      scatters: [], roads: [], surfaces: [], riftBanks: undefined,
+    };
+    assert.equal(layout.props.length, 1);
+    let clock = 0;
+    const view = await builder.build(layout, 'inspection', { now: () => ++clock, nextFrame: async () => {} });
+    view.dispose();
+    h.stop(50);
+    const exported = h.recorder.createExport();
+    const event = exported.events.find((candidate) => candidate.type === 'area4-lava-lake');
+    assert.ok(event);
+    const { chunkId, ...timing } = event.data;
+    assert.equal(chunkId, 'area:A04');
+    assert.equal(timing.placementName, 'A04_South_Lava_Transition');
+    for (const key of ['totalMs', 'sitesMs', 'clippingMs', 'geometryMs', 'normalsMs']) assert.ok(timing[key] > 0, `Missing lava-lake ${key}`);
+    assert.ok(timing.totalMs >= timing.sitesMs + timing.clippingMs + timing.geometryMs + timing.normalsMs);
+    const complete = exported.events.find((candidate) => candidate.type === 'build-complete');
+    assert.ok(complete);
+    assert.ok(exported.events.indexOf(event) < exported.events.indexOf(complete));
+    assert.deepEqual(complete.data.build.area4LavaLake, timing);
+    assert.deepEqual(stats.buildSnapshot[0].area4LavaLake, timing);
+    const placement = complete.data.build.batches.flatMap((batch) => batch.placements).find((candidate) => candidate.name === 'A04_South_Lava_Transition');
+    assert.ok(placement);
+    assert.equal(typeof placement.durationMs, 'number');
+    for (const material of Object.values(materials.area4)) material.dispose();
   });
 
   await check('Expected build cancellation records phase and partial disposal without changing disposal', async () => {

@@ -64,11 +64,13 @@ class ColoredFaces {
     }
   }
 
-  mesh(name: string, material: THREE.Material): THREE.Mesh {
+  mesh(name: string, material: THREE.Material, beforeNormals?: () => void, afterNormals?: () => void): THREE.Mesh {
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(this.positions, 3));
     geometry.setAttribute('color', new THREE.Float32BufferAttribute(this.colors, 3));
+    beforeNormals?.();
     geometry.computeVertexNormals();
+    afterNormals?.();
     const mesh = new THREE.Mesh(geometry, material);
     mesh.name = name;
     mesh.userData.worldOwnedGeometry = true;
@@ -115,6 +117,19 @@ export type Area4GroundBudgetOptions = {
   readonly rowBatchCap: number;
   readonly now?: () => number;
   readonly nextFrame?: () => Promise<void>;
+};
+
+export type Area4LavaLakeTiming = {
+  readonly totalMs: number;
+  readonly sitesMs: number;
+  readonly clippingMs: number;
+  readonly geometryMs: number;
+  readonly normalsMs: number;
+};
+
+export type Area4LavaLakeOptions = {
+  readonly now?: () => number;
+  readonly onTiming?: (timing: Area4LavaLakeTiming) => void;
 };
 
 function createArea4GroundContext(layout: AreaWorldLayout): Area4GroundContext {
@@ -294,7 +309,12 @@ export function createLavaBasin(materials: Area4MaterialSet): THREE.Group {
 
 /** A complete southern shore, entirely inside the lake's semantic rectangle.
  * The ash ground ends at its north edge; crust is scenery, never a crossing. */
-export function createArea4LavaLake(materials: Area4MaterialSet): THREE.Group {
+export function createArea4LavaLake(materials: Area4MaterialSet, options: Area4LavaLakeOptions = {}): THREE.Group {
+  const collectTimings = Boolean(options.onTiming);
+  const now = options.now ?? (() => performance.now());
+  const totalStartedAt = collectTimings ? now() : 0;
+  let sitesMs = 0, clippingMs = 0, geometryMs = 0, normalsMs = 0;
+  let geometryStartedAt = totalStartedAt;
   const { depth, surfaceY, bankWidth, bankHeight } = AREA4_BOUNDARY_SPEC.southLake;
   const width = AREA4_SPEC.visualSize.width, north = -depth / 2;
   const bank = new ColoredFaces(), molten = new ColoredFaces(), crust = new ColoredFaces();
@@ -314,6 +334,8 @@ export function createArea4LavaLake(materials: Area4MaterialSet): THREE.Group {
       molten.face(points, points.map(([x, , z]) => cool.clone().lerp(hot, clamp(.4 + .28 * Math.sin(x * .6 + z * 1.8) + .15 * Math.sin(x * 1.7 - z)))));
     }
   }
+  const sitesStartedAt = collectTimings ? now() : 0;
+  if (collectTimings) geometryMs += sitesStartedAt - geometryStartedAt;
   // Contracted Voronoi cells make irregular crust plates and branching molten
   // channels, without a repeating stepping-stone pattern or texture request.
   type Site = readonly [number, number];
@@ -322,6 +344,8 @@ export function createArea4LavaLake(materials: Area4MaterialSet): THREE.Group {
     (grain(i, 61) - .5) * width,
     crustNorth + grain(i, 73) * (crustSouth - crustNorth),
   ]);
+  let clippingStartedAt = collectTimings ? now() : 0;
+  if (collectTimings) sitesMs += clippingStartedAt - sitesStartedAt;
   for (const [index, site] of sites.entries()) {
     let polygon: Site[] = [[-width / 2, crustNorth], [-width / 2, crustSouth], [width / 2, crustSouth], [width / 2, crustNorth]];
     for (const other of sites) {
@@ -340,14 +364,35 @@ export function createArea4LavaLake(materials: Area4MaterialSet): THREE.Group {
       }
       polygon = clipped;
     }
+    geometryStartedAt = collectTimings ? now() : 0;
+    if (collectTimings) clippingMs += geometryStartedAt - clippingStartedAt;
     const contraction = .68 + .2 * grain(index, 83);
     const color = basalt.clone().lerp(ash, .4 * grain(index, 97));
     const points: Point[] = polygon.map(([x, z]) => [site[0] + (x - site[0]) * contraction, surfaceY + .035, site[1] + (z - site[1]) * contraction]);
     crust.face(points, points.map(() => color));
+    clippingStartedAt = collectTimings ? now() : 0;
+    if (collectTimings) geometryMs += clippingStartedAt - geometryStartedAt;
   }
+  geometryStartedAt = clippingStartedAt;
   const group = new THREE.Group();
-  const shore = bank.mesh('SouthLake_FracturedShore', materials.rock);
+  const groupEndedAt = collectTimings ? now() : 0;
+  if (collectTimings) geometryMs += groupEndedAt - geometryStartedAt;
+  const mesh = (faces: ColoredFaces, name: string, material: THREE.Material): THREE.Mesh => {
+    if (!collectTimings) return faces.mesh(name, material);
+    let sectionStartedAt = now(), normalsStartedAt = 0;
+    const result = faces.mesh(name, material, () => {
+      normalsStartedAt = now();
+      geometryMs += normalsStartedAt - sectionStartedAt;
+    }, () => {
+      sectionStartedAt = now();
+      normalsMs += sectionStartedAt - normalsStartedAt;
+    });
+    geometryMs += now() - sectionStartedAt;
+    return result;
+  };
+  const shore = mesh(bank, 'SouthLake_FracturedShore', materials.rock);
   shore.receiveShadow = true;
-  group.add(shore, molten.mesh('SouthLake_MoltenSurface', materials.molten), crust.mesh('SouthLake_CooledRafts', materials.rock));
+  group.add(shore, mesh(molten, 'SouthLake_MoltenSurface', materials.molten), mesh(crust, 'SouthLake_CooledRafts', materials.rock));
+  options.onTiming?.({ totalMs: now() - totalStartedAt, sitesMs, clippingMs, geometryMs, normalsMs });
   return group;
 }
