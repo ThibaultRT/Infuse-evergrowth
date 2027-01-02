@@ -51,6 +51,34 @@ export async function validateArea4Terrain(vite) {
   ground.geometry.dispose();
   budgetedGround.geometry.dispose();
 
+  const lava = terrain.createArea4LavaLake(materials.area4);
+  let lavaClock = 0, lavaTiming;
+  const timedLava = terrain.createArea4LavaLake(materials.area4, {
+    now: () => ++lavaClock,
+    onTiming: (timing) => { lavaTiming = timing; },
+  });
+  assert.ok(lavaTiming);
+  for (const key of ['totalMs', 'sitesMs', 'clippingMs', 'geometryMs', 'normalsMs']) assert.ok(lavaTiming[key] > 0, `Lava-lake ${key} was not measured`);
+  assert.ok(lavaTiming.totalMs >= lavaTiming.sitesMs + lavaTiming.clippingMs + lavaTiming.geometryMs + lavaTiming.normalsMs);
+  assert.equal(timedLava.children.length, lava.children.length);
+  for (let childIndex = 0; childIndex < lava.children.length; childIndex++) {
+    const expected = lava.children[childIndex], actual = timedLava.children[childIndex];
+    assert.equal(actual.isMesh, true);
+    assert.equal(actual.name, expected.name);
+    assert.equal(actual.receiveShadow, expected.receiveShadow);
+    assert.deepEqual(actual.userData, expected.userData);
+    assert.equal(actual.material, expected.material);
+    assert.equal(actual.geometry.index, expected.geometry.index);
+    for (const name of ['position', 'color', 'normal']) {
+      const expectedAttribute = expected.geometry.attributes[name], actualAttribute = actual.geometry.attributes[name];
+      assert.equal(actualAttribute.count, expectedAttribute.count, `Timed lava ${name} count changed`);
+      assert.equal(actualAttribute.itemSize, expectedAttribute.itemSize, `Timed lava ${name} item size changed`);
+      for (let index = 0; index < expectedAttribute.array.length; index++) assert.equal(actualAttribute.array[index], expectedAttribute.array[index], `Timed lava ${name} changed at ${index}`);
+    }
+  }
+  lava.traverse((mesh) => { if (mesh.isMesh) mesh.geometry.dispose(); });
+  timedLava.traverse((mesh) => { if (mesh.isMesh) mesh.geometry.dispose(); });
+
   const rowController = new AbortController();
   let releaseRowFrame;
   const rowFrame = new Promise((resolve) => { releaseRowFrame = resolve; });

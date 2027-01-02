@@ -9,7 +9,7 @@ import { walkSurfaceHeight } from '../../domain/world/WorldWalkSurface';
 import { createWalkSurfaceView } from './WorldWalkSurfaceView';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { BlockoutMaterial, WorldBlockoutPart } from '../../data/world/area4';
-import { createArea4GroundBudgeted, createLavaBasin, createArea4LavaLake, createRiftBanks } from './Area4TerrainView';
+import { createArea4GroundBudgeted, createLavaBasin, createArea4LavaLake, createRiftBanks, type Area4LavaLakeTiming } from './Area4TerrainView';
 import { disposeClonedSkeletons } from '../RenderingResourceDisposal';
 import type { WorldAssetKey } from '../../data/world/WorldAssetKeys';
 import { batchWorldDressing } from './WorldDressingInstances';
@@ -29,6 +29,11 @@ export type WorldBuildOptions = {
   readonly area4TerrainRowBatchCap?: number;
   readonly now?: () => number;
   readonly nextFrame?: () => Promise<void>;
+};
+
+type WorldBuildPlacementTimingContext = {
+  readonly now: () => number;
+  readonly onArea4LavaLake: (placementName: string, timing: Area4LavaLakeTiming) => void;
 };
 
 export class WorldChunkView {
@@ -111,6 +116,7 @@ export class WorldBuilder {
     const phases: WorldBuildTiming['phases'] = {};
     const batchTimings: WorldBuildBatchTiming[] = [];
     let area4Terrain: WorldBuildTiming['area4Terrain'];
+    let area4LavaLake: WorldBuildTiming['area4LavaLake'];
     const totalStartedAt = collectTimings ? now() : 0;
     const frameBudgetMs = Math.max(0, options.frameBudgetMs ?? VISUAL_STREAMING.buildFrameBudgetMs);
     const batchCap = Math.max(1, Math.floor(options.batchCap ?? VISUAL_STREAMING.buildBatchCap));
@@ -119,6 +125,14 @@ export class WorldBuilder {
     let worstFrameMs = 0;
     let worstFramePhase: WorldBuildPhase | null = null;
     this.performanceRecorder?.recordBuildStart(layout.id, layout.kind);
+    const placementTimingContext: WorldBuildPlacementTimingContext | undefined = collectTimings ? {
+      now,
+      onArea4LavaLake: (placementName, timing) => {
+        const sample = { placementName, ...timing };
+        area4LavaLake = sample;
+        this.performanceRecorder?.recordArea4LavaLake(layout.id, sample);
+      },
+    } : undefined;
     const recordFrame = (phase: WorldBuildPhase, elapsedMs: number): void => {
       if (elapsedMs <= worstFrameMs) return;
       worstFrameMs = elapsedMs;
@@ -183,7 +197,7 @@ export class WorldBuilder {
       landmarks.name = `${layout.id.replace(':', '_')}_Props`;
       view.root.add(landmarks);
       const propsWorstFrame = await measure('props', () => this.buildPlacementsBudgeted(
-        layout, layout.props, mode, frameBudgetMs, batchCap, signal, landmarks, 'props', collectTimings ? batchTimings : undefined, now, yieldFrame,
+        layout, layout.props, mode, frameBudgetMs, batchCap, signal, landmarks, 'props', collectTimings ? batchTimings : undefined, now, yieldFrame, placementTimingContext,
       ));
       if (collectTimings) recordFrame('props', propsWorstFrame);
       throwIfBuildCancelled(signal);
@@ -195,7 +209,7 @@ export class WorldBuilder {
       view.root.add(scatter);
       const scattersWorstFrame = await measure('scatters', () => this.buildPlacementsBudgeted(
         layout, layout.scatters.flatMap(expandWorldScatter), mode, frameBudgetMs, batchCap, signal, scatter,
-        'scatters', collectTimings ? batchTimings : undefined, now, yieldFrame,
+        'scatters', collectTimings ? batchTimings : undefined, now, yieldFrame, placementTimingContext,
       ));
       if (collectTimings) recordFrame('scatters', scattersWorstFrame);
       throwIfBuildCancelled(signal);
@@ -226,6 +240,7 @@ export class WorldBuilder {
         const sample = {
           chunkId: layout.id, kind: layout.kind, phases, totalMs: completedAt - totalStartedAt, worstFrameMs, worstFramePhase, batches: batchTimings,
           ...(area4Terrain ? { area4Terrain } : {}),
+          ...(area4LavaLake ? { area4LavaLake } : {}),
         };
         const recorded = this.devStats?.recordBuild(sample, completedAt) ?? {
           ...sample, count: 1, completedAt, sessionWorstFrameMs: sample.worstFrameMs, sessionWorstFramePhase: sample.worstFramePhase,
@@ -259,6 +274,7 @@ export class WorldBuilder {
     batchTimings: WorldBuildBatchTiming[] | undefined,
     now: () => number = () => performance.now(),
     yieldFrame: () => Promise<void> = nextFrame,
+    timingContext?: WorldBuildPlacementTimingContext,
   ): Promise<number> {
     const pending = [...placements];
     let worstFrameMs = 0;
@@ -272,7 +288,7 @@ export class WorldBuilder {
         const placementTimings: WorldBuildPlacementTiming[] | undefined = batchTimings ? [] : undefined;
         const results = await Promise.allSettled(batch.map(async (placement, index) => {
           const startedAt = placementTimings ? now() : 0;
-          try { return await this.createPlacement(layout, placement, mode); }
+          try { return await this.createPlacement(layout, placement, mode, false, timingContext); }
           finally {
             if (placementTimings) placementTimings.push({
               index, name: placement.name, prop: placement.prop, durationMs: now() - startedAt,
@@ -299,10 +315,13 @@ export class WorldBuilder {
     return worstFrameMs;
   }
 
-  private async createPlacement(layout: AnyWorldLayout, placement: WorldPropPlacement, mode: WorldBuildMode, local = false): Promise<THREE.Object3D> {
+  private async createPlacement(layout: AnyWorldLayout, placement: WorldPropPlacement, mode: WorldBuildMode, local = false, timingContext?: WorldBuildPlacementTimingContext): Promise<THREE.Object3D> {
     const definition: WorldPropDefinition = WORLD_PROP_CATALOG[placement.prop];
     let model = definition.procedural
-      ? (definition.procedural === 'lava-basin' ? createLavaBasin(this.materials.area4) : createArea4LavaLake(this.materials.area4))
+      ? (definition.procedural === 'lava-basin' ? createLavaBasin(this.materials.area4) : createArea4LavaLake(this.materials.area4, timingContext ? {
+        now: timingContext.now,
+        onTiming: (timing) => timingContext.onArea4LavaLake(placement.name, timing),
+      } : {}))
       : definition.blockout ? this.createBlockout(definition.blockout) : await this.assets.instantiate(definition.asset, placement.name);
     const failed = Boolean(model.userData.worldAssetFallback);
     if (!failed && definition.asset === 'terrain.highwood') fitHighwoodBankMaterial(model, this.materials.terrain.forest);
@@ -329,7 +348,7 @@ export class WorldBuilder {
       object.add(createWalkSurfaceView(definition.walkSurface, deckMaterial, failed || Boolean(definition.blockout)));
     }
     const [x, requestedY, z] = placement.position;
-    if (definition.visualChildren?.length) object.add(...await Promise.all(definition.visualChildren.map((child) => this.createPlacement(layout, { ...child, name: `${placement.name}/${child.name}` }, mode, true))));
+    if (definition.visualChildren?.length) object.add(...await Promise.all(definition.visualChildren.map((child) => this.createPlacement(layout, { ...child, name: `${placement.name}/${child.name}` }, mode, true, timingContext))));
     object.position.set(x, local || definition.walkSurface || definition.absoluteElevation ? requestedY : Math.max(requestedY, worldTerrainHeight(layout, x, z) + 0.025), z);
     object.rotation.y = placement.rotation ?? 0;
     object.scale.multiplyScalar(placement.scale ?? 1);

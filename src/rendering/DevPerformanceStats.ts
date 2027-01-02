@@ -27,6 +27,14 @@ export type WorldBuildTerrainTiming = {
   rowWorstFrameMs: number;
   normalsMs: number;
 };
+export type WorldBuildLavaLakeTiming = {
+  placementName: string;
+  totalMs: number;
+  sitesMs: number;
+  clippingMs: number;
+  geometryMs: number;
+  normalsMs: number;
+};
 export type WorldBuildTiming = {
   chunkId: string;
   kind: 'area' | 'transition';
@@ -39,6 +47,7 @@ export type WorldBuildTiming = {
   sessionWorstFramePhase: WorldBuildPhase | null;
   batches: readonly WorldBuildBatchTiming[];
   area4Terrain?: WorldBuildTerrainTiming;
+  area4LavaLake?: WorldBuildLavaLakeTiming;
   completedAt: number;
 };
 
