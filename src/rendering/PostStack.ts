@@ -87,6 +87,12 @@ export class PostStack {
     this.composer.setSize(width, height);
   }
 
+  createWarmupTarget(): THREE.WebGLRenderTarget {
+    const target = this.composer.renderTarget1.clone();
+    target.setSize(1, 1);
+    return target;
+  }
+
   render(deltaTime: number): void {
     this.renderer.info.reset();
     this.composer.render(deltaTime);

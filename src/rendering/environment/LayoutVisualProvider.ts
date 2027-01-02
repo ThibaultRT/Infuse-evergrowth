@@ -3,6 +3,7 @@ import type { VisualChunkProvider } from './WorldVisualStreamingManager';
 import { WorldBuilder, throwIfBuildCancelled, type WorldChunkView } from './WorldBuilder';
 
 export type LayoutVisualProviderHooks = {
+  readonly onPrepare?: (view: WorldChunkView, signal: AbortSignal | undefined) => Promise<void>;
   readonly onCreated?: (view: WorldChunkView) => void;
   readonly onDisposed?: (view: WorldChunkView) => void;
 };
@@ -34,6 +35,10 @@ export function createLayoutVisualProvider(
       const view = await ready.build(layout, 'runtime', { signal });
       try {
         throwIfBuildCancelled(signal);
+        if (hooks.onPrepare) {
+          await hooks.onPrepare(view, signal);
+          throwIfBuildCancelled(signal);
+        }
         hooks.onCreated?.(view);
       } catch (error) { view.dispose(); throw error; }
       let disposed = false;

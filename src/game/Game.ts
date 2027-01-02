@@ -29,6 +29,7 @@ import { ProductionWorldAssetResolver } from '../rendering/environment/WorldVisu
 import { createWorldMaterials, applyWorldMaterialQuality, disposeWorldMaterials } from '../rendering/environment/WorldMaterials';
 import { WorldBuilder } from '../rendering/environment/WorldBuilder';
 import { createLayoutVisualProvider } from '../rendering/environment/LayoutVisualProvider';
+import { shouldWarmupWorldChunk, WorldChunkWarmup } from '../rendering/environment/WorldChunkWarmup';
 import { MinionPresentation } from '../rendering/MinionPresentation';
 import { PostStack } from '../rendering/PostStack';
 import { SkyDome } from '../rendering/SkyDome';
@@ -170,9 +171,11 @@ export class Game {
 
     const worldMaterials = createWorldMaterials(worldAssetLibrary).then((materials) => { applyWorldMaterialQuality(materials, renderingQuality.renderScale); return materials; });
     const worldBuilder = worldMaterials.then((materials) => new WorldBuilder(worldAssetLibrary, materials, devStats, performanceRecorder));
+    const worldWarmup = new WorldChunkWarmup(renderer, scene, camera, () => postStack.createWarmupTarget(), devStats, performanceRecorder);
     const visualProviders: VisualChunkProvider[] = WORLD_LAYOUTS.map((layout) => {
       const gate = layout.kind === 'transition' ? gateEntities.find((candidate) => candidate.def.id === layout.connectionId) : undefined;
       return createLayoutVisualProvider(layout, worldBuilder, {
+        onPrepare: shouldWarmupWorldChunk(layout) ? (view, signal) => worldWarmup.prepare(view, signal) : undefined,
         onCreated: (view) => gate?.attachView(view),
         onDisposed: (view) => gate?.detachView(view),
       });
@@ -352,7 +355,10 @@ export class Game {
             const lavaLake = build.area4LavaLake ? `\n  A04 lava sync ${build.area4LavaLake.totalMs.toFixed(1)} · sites ${build.area4LavaLake.sitesMs.toFixed(1)} · clip ${build.area4LavaLake.clippingMs.toFixed(1)} · geom ${build.area4LavaLake.geometryMs.toFixed(1)} · normals ${build.area4LavaLake.normalsMs.toFixed(1)} ms` : '';
             return `build ${build.chunkId} #${build.count} · ${build.totalMs.toFixed(1)} ms total\n  latest ${build.worstFrameMs.toFixed(1)} ms (${build.worstFramePhase ?? '–'}) · session ${build.sessionWorstFrameMs.toFixed(1)} ms (${build.sessionWorstFramePhase ?? '–'})\n  pre ${phase('prefetch')} · terrain ${phase('terrain')} · props ${phase('props')}\n  scatter ${phase('scatters')} · dress ${phase('dressing')} ms${terrain}${lavaLake}${batch}`;
           }).join('\n') || 'builds none';
-          ui.rendererStats.textContent = `${Math.round(statsFrames * 1000 / elapsed)} FPS\n${info.calls} calls · ${info.triangles.toLocaleString()} triangles\narea ${currentAreaId} · hero ${gameplay.hero.position.x.toFixed(1)}, ${gameplay.hero.position.z.toFixed(1)}\nvisuals ${mountedAreas}\ntransitions ${mountedTransitions}\nloading ${visualResidency.pendingIds.join(', ') || 'none'}\nviews ${activeEnemies} · mixers ${activeMixers} · loads ${pendingEnemyLoads}\nenemy/frame +${enemyStats.proximityActivations.toFixed(2)} prox +${enemyStats.onDemandActivations.toFixed(2)} demand -${enemyStats.deactivations.toFixed(2)}\nview/frame ${enemyStats.constructions.toFixed(2)} build · ${enemyStats.disposals.toFixed(2)} dispose\nview CPU/frame +${enemyStats.constructionMs.toFixed(2)} ms · -${enemyStats.disposalMs.toFixed(2)} ms\nmax/frame ${enemyStats.maximumActivations} activations · ${enemyStats.maximumDisposals} disposals\n${renderer.info.memory.geometries} geometries · ${renderer.info.memory.textures} textures · ${renderer.info.programs?.length ?? 0} programs\nworld ${Math.round(assetCache.estimatedBytes / 1048576)} MiB · retained ${Math.round(assetCache.retainedBytes / 1048576)} · unused ${Math.round(assetCache.unusedBytes / 1048576)}\ncache ${assetCache.entries} entries · ${assetCache.users} leases · ${assetCache.evictions} evictions · ${assetCache.reactivations} reactivations\n${buildTimings}\n${environmentOcclusion.diagnostic}\n${renderer.domElement.width}×${renderer.domElement.height} buffer`;
+          const warmupTimings = [...devStats.warmupSnapshot].sort((left, right) => right.completedAt - left.completedAt).slice(0, 1).map((warmup) =>
+            `warm ${warmup.chunkId} #${warmup.count} ${warmup.outcome} · ${warmup.totalMs.toFixed(1)} ms total\n  compile ${warmup.compileCallMs.toFixed(1)} call / ${warmup.compileMs.toFixed(1)} wall · tex ${warmup.texturesInitialized}/${warmup.textureCount} · work ${warmup.textureWorkMs.toFixed(1)} · slice ${warmup.worstTextureSliceMs.toFixed(1)} ms · ${warmup.targetType}/${warmup.targetSamples}x${warmup.errorName ? ` · ${warmup.errorName}` : ''}`,
+          ).join('\n');
+          ui.rendererStats.textContent = `${Math.round(statsFrames * 1000 / elapsed)} FPS\n${info.calls} calls · ${info.triangles.toLocaleString()} triangles\narea ${currentAreaId} · hero ${gameplay.hero.position.x.toFixed(1)}, ${gameplay.hero.position.z.toFixed(1)}\nvisuals ${mountedAreas}\ntransitions ${mountedTransitions}\nloading ${visualResidency.pendingIds.join(', ') || 'none'}\nviews ${activeEnemies} · mixers ${activeMixers} · loads ${pendingEnemyLoads}\nenemy/frame +${enemyStats.proximityActivations.toFixed(2)} prox +${enemyStats.onDemandActivations.toFixed(2)} demand -${enemyStats.deactivations.toFixed(2)}\nview/frame ${enemyStats.constructions.toFixed(2)} build · ${enemyStats.disposals.toFixed(2)} dispose\nview CPU/frame +${enemyStats.constructionMs.toFixed(2)} ms · -${enemyStats.disposalMs.toFixed(2)} ms\nmax/frame ${enemyStats.maximumActivations} activations · ${enemyStats.maximumDisposals} disposals\n${renderer.info.memory.geometries} geometries · ${renderer.info.memory.textures} textures · ${renderer.info.programs?.length ?? 0} programs\nworld ${Math.round(assetCache.estimatedBytes / 1048576)} MiB · retained ${Math.round(assetCache.retainedBytes / 1048576)} · unused ${Math.round(assetCache.unusedBytes / 1048576)}\ncache ${assetCache.entries} entries · ${assetCache.users} leases · ${assetCache.evictions} evictions · ${assetCache.reactivations} reactivations\n${buildTimings}${warmupTimings ? `\n${warmupTimings}` : ''}\n${environmentOcclusion.diagnostic}\n${renderer.domElement.width}×${renderer.domElement.height} buffer`;
           statsFrames = 0;
           statsStartedAt = now;
         }
